@@ -8,6 +8,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
         .file_descriptor_set_path(out_dir.join("jobworkerp_conductor_descriptor.bin")) // for reflection
+        // prost-build does not derive Eq/Hash for messages with a repeated message field, but the
+        // service code generated in grpc-admin assumes them for responses embedding these.
+        .message_attribute(
+            ".jobworkerp_conductor.data.CronSchedulerData",
+            "#[derive(Eq, Hash)]",
+        )
+        .message_attribute(
+            ".jobworkerp_conductor.data.CronScheduler",
+            "#[derive(Eq, Hash)]",
+        )
         .compile_protos(
             &[
                 "protobuf/jobworkerp_conductor/data/jobworkerp_server.proto",

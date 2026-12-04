@@ -1,6 +1,7 @@
 pub mod config_management;
 pub mod cron_scheduler;
 pub mod execution_ref;
+pub mod jobworkerp_node;
 pub mod jobworkerp_server;
 pub mod module;
 pub mod notification;
@@ -13,6 +14,7 @@ pub mod worker_result_handler;
 use crate::error::UiEventHandlerError;
 use anyhow::Result;
 use command_utils::util::id_generator::{self, IDGenerator};
+use infra_utils::infra::rdb::Rdb;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -40,6 +42,9 @@ impl IdGeneratorWrapper {
             .and_then(|mut g| g.generate())
     }
 }
+
+/// A transaction's connection: what writes spanning several statements run on.
+pub type Connection = <Rdb as sqlx::Database>::Connection;
 
 pub trait UseIdGenerator {
     fn id_generator(&self) -> &IdGeneratorWrapper;

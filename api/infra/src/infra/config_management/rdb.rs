@@ -1,4 +1,5 @@
 use crate::error::UiEventHandlerError;
+use crate::infra::cron_scheduler::rdb::attach_servers;
 use crate::infra::cron_scheduler::rows::CronSchedulerRow;
 use crate::infra::jobworkerp_server::rows::JobworkerpServerRow;
 use crate::infra::slack_event_handler::rows::SlackEventHandlerRow;
@@ -13,15 +14,15 @@ use sqlx::Row;
 
 /// The tables a bulk delete clears, dependents first so the servers they
 /// reference go last.
-const TABLES_DEPENDENTS_FIRST: [&str; 4] = [
+const TABLES_DEPENDENTS_FIRST: [&str; 5] = [
     "worker_result_handler",
+    "cron_scheduler_server",
     "cron_scheduler",
     "slack_event_handler",
     "jobworkerp_server",
 ];
 
-/// What a bulk write runs on: a transaction's connection, so it can be rolled back.
-pub type Connection = <Rdb as sqlx::Database>::Connection;
+use crate::infra::Connection;
 
 /// Every stored setting's id and name: what a bulk delete must announce.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -90,23 +91,30 @@ pub trait ConfigManagementRepository: UseRdbPool + Sync + Send {
         Ok(())
     }
 
+    /// Reads in one transaction so that every scheduler comes with the servers it had then.
     async fn load_all_configs(&self) -> Result<StoredConfigs> {
-        let pool = self.db_pool();
-        let servers: Vec<JobworkerpServerRow> = fetch_all(pool, "jobworkerp_server").await?;
-        let schedulers: Vec<CronSchedulerRow> = fetch_all(pool, "cron_scheduler").await?;
+        let mut tx = self
+            .db_pool()
+            .begin()
+            .await
+            .map_err(UiEventHandlerError::DBError)?;
+        let servers: Vec<JobworkerpServerRow> = fetch_all(&mut tx, "jobworkerp_server").await?;
+        let schedulers: Vec<CronSchedulerRow> = fetch_all(&mut tx, "cron_scheduler").await?;
+        let schedulers = attach_servers(&mut tx, schedulers).await?;
         let listeners: Vec<WorkerResultHandlerRow> =
-            fetch_all(pool, "worker_result_handler").await?;
+            fetch_all(&mut tx, "worker_result_handler").await?;
         let slack_handlers: Vec<SlackEventHandlerRow> =
-            fetch_all(pool, "slack_event_handler").await?;
+            fetch_all(&mut tx, "slack_event_handler").await?;
+        tx.commit().await.map_err(UiEventHandlerError::DBError)?;
         Ok(StoredConfigs {
             servers: servers
                 .iter()
                 .map(|row| (row.id, row.to_proto().data.unwrap_or_default()))
                 .collect(),
             schedulers: schedulers
-                .iter()
-                .map(|row| Ok(row.to_proto()?.data.unwrap_or_default()))
-                .collect::<Result<_>>()?,
+                .into_iter()
+                .map(|scheduler| scheduler.data.unwrap_or_default())
+                .collect(),
             listeners: listeners
                 .iter()
                 .map(|row| row.to_proto().data.unwrap_or_default())
@@ -119,14 +127,14 @@ pub trait ConfigManagementRepository: UseRdbPool + Sync + Send {
     }
 }
 
-async fn fetch_all<T>(pool: &RdbPool, table: &str) -> Result<Vec<T>>
+async fn fetch_all<T>(conn: &mut Connection, table: &str) -> Result<Vec<T>>
 where
     T: for<'r> sqlx::FromRow<'r, <Rdb as sqlx::Database>::Row> + Send + Unpin,
 {
     Ok(sqlx::query_as::<Rdb, T>(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM `{table}` ORDER BY `name`"
     )))
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .map_err(UiEventHandlerError::DBError)?)
 }

@@ -3,8 +3,9 @@ name: Release
 # Maintained in the private source repository and published here by its
 # release sync together with the rest of .github/; edit it there, not here.
 # The release sync pushes a vMAJOR.MINOR.PATCH tag, which builds conductor-main
-# for every supported platform, attaches the archives, SHA256SUMS and build
-# provenance attestations to the GitHub Release for the tag, and then
+# for every supported platform, attaches the archives, the jobworkerp host
+# script, SHA256SUMS and build provenance attestations to the GitHub Release
+# for the tag, and then
 # publishes two multi-platform container images built from the same Linux
 # binaries: conductor alone, and the all-in-one image that bundles the
 # jobworkerp all-in-one server (verified on each architecture first). Tests
@@ -58,12 +59,12 @@ jobs:
           submodules: recursive
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
 
       - name: Install cargo-about
-        run: bash scripts/install-cargo-about.sh "${RUNNER_TEMP}/cargo-about"
+        uses: sutr-app/portable-binary-release/install-cargo-about@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Generate license listing
         run: |
@@ -128,10 +129,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install protoc
-        run: bash scripts/install-protoc.sh "${RUNNER_TEMP}/protoc"
+        uses: sutr-app/portable-binary-release/install-protoc@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -166,16 +167,31 @@ jobs:
           name: third-party-licenses
           path: licenses
 
+      - name: Release version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >>"${GITHUB_OUTPUT}"
+
+      # Checked on the runner that built it, before anything is published:
+      # the Linux builds are fully static (musl), the macOS build links only
+      # system libraries and does not demand a newer macOS than the matrix
+      # sets, and the binary reports the release version.
+      - name: Verify binary
+        uses: sutr-app/portable-binary-release/verify-binary@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
+        with:
+          files: target/${{ matrix.target }}/release/${{ env.BINARY }}
+          kind: executable
+          linkage: static
+          macos-deployment-target: ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+          allowed-deps: /usr/lib/* /System/Library/*
+          expected-version: ${{ steps.version.outputs.version }}
+
       # COPYFILE_DISABLE keeps macOS tar from adding AppleDouble (._*) files.
-      - name: Verify and package
+      - name: Package
         env:
           TARGET: ${{ matrix.target }}
-          # The matrix name is the platform verify-server-artifact.sh checks.
-          PLATFORM: ${{ matrix.name }}
           COPYFILE_DISABLE: '1'
         run: |
           built="target/${TARGET}/release/${BINARY}"
-          bash scripts/verify-server-artifact.sh "${built}" "${PLATFORM}" "${GITHUB_REF_NAME#v}"
           stage="${BINARY}-${TARGET}"
           mkdir -p "dist/${stage}"
           cp "${built}" LICENSE licenses/THIRD-PARTY-LICENSES.txt README.md README_ja.md dot.env "dist/${stage}/"
@@ -220,8 +236,13 @@ jobs:
 
       - name: Write checksums and release notes
         run: |
+          # The host script is published as is, covered by the same SHA256SUMS
+          # and provenance as the archives. dist/ holds build output only, so it
+          # is named as a directory or a glob: the public sync reads a path to a
+          # .sh file in a workflow as a script the repository must publish.
+          install -m 0755 scripts/jobworkerp-host.sh dist/
           ls -l dist
-          (cd dist && sha256sum -- *.tar.gz >SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz jobworkerp-host.sh >SHA256SUMS && cat SHA256SUMS)
           # The release sync commit lists the changes since the previous release.
           git log -1 --format=%B >release-notes.md
           cat release-notes.md
@@ -229,7 +250,9 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.sh
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
@@ -240,6 +263,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.sh
             dist/SHA256SUMS
 
   # Runs after the release exists, so `latest` never points at an image whose

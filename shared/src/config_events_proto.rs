@@ -498,6 +498,7 @@ impl ConfigChangeEventWrapper {
                 channel: Some("test_channel".to_string()),
             })),
             job_timeout_sec: None,
+            jobworkerp_server_ids: vec![JobworkerpServerId { value: 1 }],
         }
     }
 

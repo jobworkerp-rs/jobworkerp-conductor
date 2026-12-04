@@ -173,6 +173,9 @@ async fn redis_test() -> Result<()> {
         updated_at: 0,
         args: Some(r#"{"redis": "test"}"#.to_string()),
         job_timeout_sec: Some(0),
+        jobworkerp_server_ids: vec![proto::jobworkerp_conductor::data::JobworkerpServerId {
+            value: 3,
+        }],
         execution_target: None,
     };
     // clear first

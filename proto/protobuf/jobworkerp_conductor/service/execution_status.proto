@@ -51,13 +51,24 @@ message TriggerExecutionRequest {
   // Optional override args (JSON), Cron only. When unset the source's configured args are used;
   // when set they replace (not merge) the configured args.
   optional string args_json = 3;
+  // Run on this server only. It must be one of the scheduler's servers. When unset, every enabled
+  // server of the scheduler runs (disabled and deleted servers are skipped).
+  optional jobworkerp_conductor.data.JobworkerpServerId jobworkerp_server_id = 4;
+}
+
+// The execution on one server of a manual trigger.
+message TriggerExecutionResult {
+  jobworkerp_conductor.data.JobworkerpServerId jobworkerp_server_id = 1;
+  optional jobworkerp_conductor.data.ExecutionRefId execution_ref_id = 2;
+  jobworkerp_conductor.data.ExecutionRuntimeStatus status = 3;
 }
 
 message TriggerExecutionResponse {
-  // Created ExecutionRef id. Present even when the job fails terminally (recorded for tracking);
-  // absent only when no ExecutionRef could be created.
+  // The first of `results` (kept for old clients).
   optional jobworkerp_conductor.data.ExecutionRefId execution_ref_id = 1;
   jobworkerp_conductor.data.ExecutionRuntimeStatus status = 2;
+  // One per server that ran, in the order of the scheduler's servers. All share one triggered_at.
+  repeated TriggerExecutionResult results = 3;
 }
 
 // Re-run the source that an existing ExecutionRef points at, using the source's CURRENT config
@@ -85,12 +96,16 @@ service ExecutionStatusService {
       returns (CreateExecutionRefResponse);
   rpc FindExecutionRef(jobworkerp_conductor.data.ExecutionRefId)
       returns (OptionalExecutionRefResponse);
+  // The latest ref by triggered_at DESC, id DESC. A scheduler with several servers records one ref
+  // per server for each firing, so this returns one of them; read FindListBySource and group by
+  // triggered_at for the latest of every server.
   rpc FindLatestBySource(ExecutionSourceRequest)
       returns (OptionalExecutionRefResponse);
   rpc FindListBySource(ExecutionSourceRequest)
       returns (stream jobworkerp_conductor.data.ExecutionRef);
   rpc FindRuntimeStatus(ExecutionRuntimeStatusRequest)
       returns (OptionalExecutionRuntimeStatusResponse);
+  // The runtime status of the ref FindLatestBySource returns (one server of the latest firing).
   rpc FindLatestRuntimeStatusBySource(ExecutionSourceRequest)
       returns (OptionalExecutionRuntimeStatusResponse);
   rpc CancelExecution(jobworkerp_conductor.data.ExecutionRefId)

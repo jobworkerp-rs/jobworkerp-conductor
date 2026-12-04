@@ -13,6 +13,7 @@ English: [README.md](README.md)
 - **Slack handler**: Slack Socket Mode の message、app mention、reaction を条件に一致させます。
 - **Worker result handler**: 指定した jobworkerp worker の結果を監視し、後続処理を実行します。
 - **gRPC admin API**: jobworkerp server、handler、scheduler、実行状態を管理します。
+- **MCP server**（任意）: AI agent が登録済みの jobworkerp server を選び、その上で関数を実行できます。
 - **DB backed configuration**: ローカル / 単一プロセス構成では SQLite を使い、MySQL 向け build も利用できます。
 
 ## リポジトリ構成
@@ -25,6 +26,8 @@ jobworkerp-handler/     Worker result listener
 api/app/                アプリケーションサービス
 api/infra/              リポジトリ実装と DB セットアップ
 api/grpc-admin/         gRPC admin server
+api/mcp-server/         jobworkerp server を agent が操作するための MCP server
+skills/                 MCP server 経由でホストを操作するための agent skill
 proto/                  Protocol Buffers 定義
 shared/                 実行、バリデーション、通知の共通処理
 modules/                再利用ライブラリ crate
@@ -165,6 +168,9 @@ cargo run --bin conductor-main -- --version
 | `CONDUCTOR_CRON_TIMEZONE` | no | cron schedule を解釈する IANA time zone。未設定時は `TZ`、次に UTC。 |
 | `JOBWORKERP_URL` | worker 登録時 yes | `register-workers` / `unregister-workers` が接続する jobworkerp endpoint。 |
 | `CONDUCTOR_GRPC_URL` | no | 登録される admin worker に保存する conductor gRPC URL。デフォルト: `http://localhost:9090`。 |
+| `MCP_ADDR` | no | MCP server の待ち受けアドレス（例: `127.0.0.1:8000`）。未設定なら MCP server を起動しません。[MCP Server](#mcp-server) を参照。 |
+| `CONDUCTOR_JOIN_TOKEN` / `CONDUCTOR_JOIN_TOKEN_FILE` | no | jobworkerp のノードが自己登録に使う参加用トークン（値か、値を書いたファイル。両方を設定すると起動を止めます）。未設定なら、どのノードも登録できません。[自己登録するノード](#自己登録するノード) を参照。 |
+| `CONDUCTOR_NODE_HEARTBEAT_INTERVAL_SEC` | no | ノードに求める生存通知の間隔（秒、1〜3600）。ノードは 3 回分の間、生きているとみなします。デフォルト: `30`。 |
 
 ### 設定変更通知
 
@@ -197,12 +203,12 @@ grpcurl -plaintext -d '{
 }' 127.0.0.1:9090 jobworkerp_conductor.service.JobworkerpServerService/Create
 ```
 
-cron scheduler を作成します。`tokio-cron-scheduler` は秒 field を含む cron expression を受け取れます。次の例は毎時0分に実行します。
+cron scheduler を作成します。`tokio-cron-scheduler` は秒 field を含む cron expression を受け取れます。次の例は毎時0分に、2 台の jobworkerp サーバーで実行します。
 
 ```bash
 grpcurl -plaintext -d '{
   "name": "hourly-report",
-  "jobworkerp_server_id": {"value": 1},
+  "jobworkerp_server_ids": [{"value": 1}, {"value": 2}],
   "crontab": "0 0 * * * *",
   "enabled": true,
   "description": "Run an hourly report workflow",
@@ -215,6 +221,18 @@ grpcurl -plaintext -d '{
 ```
 
 cron の `job_timeout_sec` は秒単位です。省略時は1200秒、`0` は無制限です。DB設定をTOMLでバックアップ・復元する場合もこの値が保持されます。この設定はlegacy TOML実行モードには適用されません。
+
+スケジュールは、複数の jobworkerp サーバーで実行できます。
+
+- `jobworkerp_server_ids` に実行先のサーバーを並べます（1〜32 台、重複なし）。発火のたびに、並べたサーバー全部で同時に実行し、サーバーごとに実行記録を 1 件作ります。1 回の発火の記録は、同じ `triggered_at` を持ちます。
+- 無効なサーバーと削除したサーバーは、発火のたびに除きます。1 台も残らなければ、警告をログに出すだけです。削除したサーバーを含むスケジュールも保存できますが、一覧に新しく足すサーバーは存在している必要があります。
+- サーバーの変更（接続先、有効・無効）は、次の発火から反映されます。再起動は要りません。
+- 実行対象が `worker` のときは、その worker が並べたすべてのサーバーに必要です。
+- 投入には 5 秒の上限があるので、応答しないサーバーはそのサーバーだけが失敗します。遅いサーバーでは、上限の後にジョブが投入され、記録は投入の失敗になることがあります。ただし、発火した処理はジョブが終わるまで（job の timeout まで）待ち、前の発火を待たずに次の発火が始まります。間隔の短いスケジュールで応答しないサーバーがあると、処理がたまることがあります。
+- `ExecutionStatusService.TriggerExecution` は、スケジュールの有効なサーバー全部で実行します。`jobworkerp_server_id` を指定すると、そのサーバー（スケジュールのサーバーの 1 つ）だけで実行します。`results` にサーバーごとの結果が入り、`execution_ref_id` と `status` には先頭の結果が入ります。`ReExecute` は元の記録のサーバーだけで実行します。そのサーバーがスケジュールのサーバーでなくなったとき、無効なとき、削除されたときは `FAILED_PRECONDITION` になります。
+- `FindLatestBySource` は、最新の発火のうち 1 台分の記録を返します。サーバーごとの最新は、`FindListBySource` を読んで `triggered_at` でまとめてください。
+- 非推奨の `jobworkerp_server_id` は、読むときは先頭のサーバーが入り、書くときは `jobworkerp_server_ids` が空の場合だけ使われます。これしか知らないクライアントで複数台のスケジュールを更新すると、1 台に戻ります。
+- 同じ DB で新しい版を動かす前に、古い版の conductor をすべて止めてください。古い版は、各スケジュールを先頭のサーバーだけで実行します。
 
 Slack message handler を作成します。
 
@@ -275,8 +293,155 @@ grpcurl -plaintext -d "$(jq -n --rawfile t settings.toml \
 - 取り込んだ設定には新しい ID が付くため、それまでの実行履歴とはつながらなくなります。`ClearAllConfigs` は実行履歴を残します。
 - 取り込みや `ClearAllConfigs` の後は、個別の変更と同じく動作中のスケジューラーやハンドラーに通知されます。再起動は不要です。
 - `enabled_only: true` は有効な設定と、それらが使うサーバー（無効でも）を書き出します。そのまま取り込めるようにするためです。
-- 使うサーバーが削除された設定は取り込み直せないため、書き出しから外し、応答の `left_out` に並べます。
+- 使うサーバーが削除された設定は取り込み直せないため、書き出しから外し、応答の `left_out` に並べます。ほかのサーバーが残っているスケジュールは、削除されたサーバーを除いて書き出し、除いたサーバーを `left_out` に並べます。
+- スケジュールのサーバーは、1 つの名前か名前の配列（`jobworkerp = ["main", "spare"]`）で書きます。ジョブ結果ハンドラーと、レガシーの TOML モードの項目は、1 つの名前だけです。
 - レガシーの TOML モードも同じファイルを読みますが、無効の項目は読み飛ばし、`slack_handlers` は扱いません。
+
+## MCP Server
+
+`MCP_ADDR` を設定すると、`conductor-main`（デフォルトの DB 駆動モード）は [MCP](https://modelcontextprotocol.io/) server も起動し、`http://<MCP_ADDR>/mcp` で Streamable HTTP を待ち受けます。AI agent はこれを使い、登録済みの jobworkerp server を名前で選んで操作します。`serve --legacy-mode` では起動しません。
+
+| Tool | 内容 |
+| --- | --- |
+| `list_servers` | 登録済みの server の一覧。有効かどうか、到達できるか、worker instance の数、ホストの要約（CPU コア、メモリ、GPU、ラベル）、自己登録した server ではノードが生きているか。 |
+| `get_server` | 1 つの server の channel と worker instance の一覧。worker instance ごとにホスト情報（OS、CPU、メモリ、GPU、ディスク、ラベル）とホスト状況（空きメモリ、負荷、ディスクの空き容量、実行中のジョブ数）を返します。server が応答しないときは、最後に報告された worker instance を `stale` を付けて返します。 |
+| `list_functions` | server の runner と worker の一覧。 |
+| `get_function` | 関数の設定と引数の JSON Schema。 |
+| `execute_function` | runner または worker を実行します。結果を待つ（`timeout_sec` を指定しなければジョブの timeout は 1200 秒）か、`wait: false`（worker のみ）で実行 ID だけをすぐに返します。 |
+| `upsert_worker` | 設定を固定した runner を、1 つ以上の server に worker として登録します。server ごとの成否を返します。 |
+| `delete_worker` | server から worker を削除します。 |
+| `get_execution` | 実行の状態と結果。 |
+| `cancel_execution` | `wait: false` で投入した実行を中止します。 |
+
+実行はすべて実行記録（source type `AGENT_OPERATION`。server、関数、引数を含む）として保存され、実行状態の API と管理画面に現れます。runner の設定は記録に残さないので、認証情報は引数ではなく設定か登録済みの worker で渡してください。`get_execution` と `cancel_execution` が扱うのは、MCP から実行したものだけです。無効な server への操作は拒否します。
+
+| 変数 | 内容 |
+| --- | --- |
+| `MCP_ADDR` | 待ち受けアドレス。未設定なら MCP server を起動しません。 |
+| `MCP_AUTH_ENABLED` | `true` で `Authorization: Bearer <token>` を必須にします。デフォルト: `false`。 |
+| `MCP_AUTH_TOKENS` | 受け付ける token（カンマ区切り）。`MCP_AUTH_ENABLED=true` のときだけ使います。`MCP_AUTH_ENABLED` を書かずに token だけを設定すると、起動をエラーで止めます。 |
+| `MCP_AUTH_TOKEN_FILE` | 受け付ける token を 1 行に 1 つ書いたファイル。`MCP_AUTH_TOKENS` より優先します。 |
+| `MCP_ALLOWED_HOSTS` | 受け付ける `Host` ヘッダーの値（カンマ区切り。client が port を付けて送る場合は port も書く）。未設定なら loopback の名前だけ。`*` ですべて。 |
+
+ほかのマシンから接続させる場合は、届くアドレスで待ち受け、client が使う名前を列挙します。loopback 以外で待ち受けるときは、認証も有効にしてください（`MCP_ALLOWED_HOSTS` は DNS rebinding を防ぐだけで、認証ではありません）。
+
+```bash
+MCP_ADDR=0.0.0.0:8000
+MCP_ALLOWED_HOSTS=conductor.lan:8000,192.168.1.10:8000
+MCP_AUTH_ENABLED=true
+MCP_AUTH_TOKEN_FILE=/etc/conductor/mcp-token
+```
+
+Claude Code からは次のように接続します。
+
+```bash
+claude mcp add --transport http conductor http://conductor.lan:8000/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+`skills/jobworkerp-conductor-hosts/` は、これらの tool の使い方をまとめた agent skill です。agent の skills ディレクトリにコピーして使います。
+
+**この endpoint に届く相手は、登録済みのすべてのホストで任意のコマンドを実行できます**（`COMMAND` などの runner 経由）。通信は平文の HTTP で、Bearer token も暗号化されずに流れます。信頼できるネットワークの中だけで使うか、TLS を終端する reverse proxy を前に置いてください。
+
+standalone 構成の jobworkerp 0.25.0 以前は自分の worker instance を報告しないため、`get_server` の worker instance の一覧が空になります。関数の実行には影響しません。ホスト情報とホスト状況には jobworkerp 0.26.0 以降が要ります。
+
+### 自己登録するノード
+
+jobworkerp のノード（0.26.0 以降）は、`CONDUCTOR_URL` と同じ参加用トークンを設定して起動すると、conductor に自己登録します。server を手で追加する必要はありません。
+
+```bash
+# conductor
+CONDUCTOR_JOIN_TOKEN_FILE=/etc/conductor/join-token
+
+# 各 jobworkerp ノード（all-in-one または grpc-front）
+CONDUCTOR_URL=http://conductor.lan:9090
+CONDUCTOR_JOIN_TOKEN_FILE=/etc/jobworkerp/join-token
+CONDUCTOR_NODE_NAME=gpu-box            # 既定: hostname
+CONDUCTOR_NODE_URL=http://192.168.1.20:9000   # 既定: GRPC_ADDR と LAN のアドレスから作る
+```
+
+ノードは起動時に登録し、生存通知を送り、終了時に登録を解除します。conductor が止まっている間は再試行を続けます。conductor はノードを名前で突き合わせます。
+
+- 新しい名前は server になります。手で追加した server や `bootstrap` で作った server は上書きしません。同じ名前のノードは、その server の名前を変えるか削除するまで拒否します。
+- 1 つのノードを複数のプロセスが登録していることがあります（scalable 構成のノードの複製）。ノードのアドレスが変わるのは、ほかのプロセスが生きていないときだけです。
+- 生存通知が 3 回分届かないノードは、`list_servers` で `node.alive: false` になります。cron などが参照していることがあるので、server は残します。
+
+登録は平文の gRPC 管理 API（`GRPC_ADDR`）で受け付けます。参加用トークンを知っていれば、新しいノードを登録したり、生きていないノードのアドレスを差し替えたりできます。信頼できるネットワークの中だけで使ってください。
+
+### ホストで jobworkerp を起動する
+
+conductor の各リリースに付く `jobworkerp-host.sh`（`scripts/` にもあります）は、1 回の実行でホストに jobworkerp の all-in-one を導入し、設定を書き、起動します。`--conductor-url` を付けると、上のとおりノードが自己登録します。
+
+```bash
+base=https://github.com/jobworkerp-rs/jobworkerp-conductor/releases/latest/download
+curl -fsSLO "$base/jobworkerp-host.sh" && curl -fsSLO "$base/SHA256SUMS"
+grep ' jobworkerp-host.sh$' SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
+bash jobworkerp-host.sh --conductor-url http://conductor.lan:9090 \
+  --join-token-file /etc/jobworkerp/join-token --label gpu=rtx4090
+```
+
+- jobworkerp のリリース（`--version`、既定は latest）を取得し、展開する前にそのリリースの `SHA256SUMS` で検査します（`--verify-attestation` を付けると `gh` で build provenance も検査します）。導入済みの版は取得し直しません。`--prefix` の既定は、root なら `/opt/jobworkerp`、それ以外は `~/.local/share/jobworkerp` です。
+- 引数から `<prefix>/jobworkerp.env`（権限 600）を書き（そのほかの jobworkerp の設定は `--env` と `--env-file` で渡します）、その設定だけで jobworkerp を前面で起動します。`--systemd` を付けると代わりに unit を入れ（user unit は `--user`、system unit を動かすユーザーは `--run-as`）、版か設定が変わったときに再起動します。`--no-start` は導入と設定だけを行います。
+- jobworkerp が黙って無視する設定は拒否します。参加用トークンのない `--conductor-url`、`--run-as` のユーザーが読めないトークンファイル、`--default-concurrency`・`--channels`・`--channel-concurrencies` の一部だけの指定です。
+- `--join-token` の値はほかのローカルユーザーが `ps` で見られるので、`--join-token-file` を使ってください。jobworkerp はトークンファイルを起動時に読みます。ファイルのトークンを変えたら、`--systemd` ではスクリプトをもう一度実行してください（サービスを再起動します）。前面で動かしている場合は jobworkerp を起動し直してください。
+- 対応するホストは、glibc 2.39 以降の Linux x86_64/aarch64（Ubuntu 24.04、Debian 13 以降）と macOS arm64 です。すべての引数は `bash jobworkerp-host.sh --help` で確認できます。
+
+jobworkerp は、ジョブが求めるコマンドをそのユーザーの権限で何でも実行します。root で動かすと agent がホストを保守できる代わりに、何でもできてしまいます。そうしたくない場合は、専用のユーザーを `--run-as` で指定してください。
+
+#### 後から設定を変える
+
+変えたい引数も変えない引数も、すべて付けてスクリプトをもう一度実行してください。env ファイルはその実行の引数だけから書くので、省いた引数の設定は消えます。`--systemd` では、版か設定か unit が変わったときにサービスを再起動します。前面で動かしている場合は、jobworkerp を止めてからスクリプトを実行し直してください。
+
+- **別の conductor に移す:** `--conductor-url` を変えます。新しい conductor の参加用トークンが違えば、トークンも変えます。再起動のとき、jobworkerp は古い conductor から登録を解除し、新しい conductor に同じ名前で登録します（新しい conductor に、同じ名前で手で追加した server があると拒否されます）。古い conductor には server が生きていない状態（`node.alive` が false）で残るので、不要ならそちらで削除してください。
+- **conductor に登録しない:** `--conductor-url` とそのほかの登録の引数を外します。
+- `<prefix>/work` の worker、SQLite のデータベース、plugin は残ります。
+
+jobworkerp は止まるときに実行中のジョブを待ちますが、systemd は止めるときの待ち時間（既定は 90 秒）を過ぎると強制終了します。そのため、それより長いジョブは再起動で中断されることがあります。
+
+#### macOS でログイン時に起動する（launchd）
+
+`--systemd` は Linux 専用です。macOS では、`--no-start` で導入と設定だけを行い、同じ env ファイルを読む launchd の agent で jobworkerp を起動します。launchd はネットワークを待てないので、`--node-url` を指定してください。
+
+```bash
+bash jobworkerp-host.sh --no-start --grpc-addr 0.0.0.0:9000 \
+  --conductor-url http://conductor.lan:9090 \
+  --join-token-file ~/.config/jobworkerp/join-token \
+  --node-url http://<この Mac のアドレス>:9000
+```
+
+`~/Library/LaunchAgents/io.jobworkerp.host.plist` を、`<user>` を自分のユーザー名に置き換えて作ります（launchd は `~` を展開しません）。
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.jobworkerp.host</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>cd "$0/work" || exit 1; while IFS= read -r l; do case "$l" in ""|\#*) ;; *) export "$l" ;; esac; done &lt; "$0/jobworkerp.env"; exec "$0/current/all-in-one"</string>
+    <string>/Users/&lt;user&gt;/.local/share/jobworkerp</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>/Users/&lt;user&gt;/.local/share/jobworkerp/work/log/launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/&lt;user&gt;/.local/share/jobworkerp/work/log/launchd.log</string>
+</dict>
+</plist>
+```
+
+agent は、`jobworkerp.env` の各行（コメントを除く）を環境変数にしてから jobworkerp を起動します。設定は env ファイルの 1 か所にまとまったままです。異常終了したときは、`Restart=on-failure` と同じく起動し直します。
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.jobworkerp.host.plist  # 起動（以後ログインのたびに起動）
+launchctl print gui/$(id -u)/io.jobworkerp.host                                    # 状態
+launchctl kickstart -k gui/$(id -u)/io.jobworkerp.host                             # 再起動
+launchctl bootout gui/$(id -u)/io.jobworkerp.host                                  # 停止と登録の解除
+```
+
+設定を変えるときは、`--no-start` とすべての引数を付けてスクリプトを再実行し、agent を再起動してください。`--systemd` と違い、自動では再起動しません。agent はユーザーのログイン時に起動します。ログインなしでマシンの起動時に動かすには、plist を `/Library/LaunchDaemons` に root の所有で置き、`UserName` のキーを足して、`sudo launchctl bootstrap system <plist>` で登録してください。
 
 ## Slack 設定
 
@@ -288,6 +453,31 @@ grpcurl -plaintext -d "$(jq -n --rawfile t settings.toml \
 6. App を workspace に install します。
 
 `SLACK_APP_TOKEN` が未設定または空の場合、conductor は Slack Socket Mode listener なしで起動します。
+
+### Slack のイベントから渡る引数
+
+Slack のイベントがハンドラーに一致すると、ジョブには 1 つの JSON オブジェクトが渡ります。イベントは `slack_event` の下に入り、ハンドラーの `args`（JSON）のキーは最上位にマージされます。`args` に `slack_event` というキーがあると、イベントはその値で置き換わります。ワークフローではこのオブジェクトが入力になるので、メッセージの本文は `${ $workflow.input.slack_event.text }` で読めます。
+
+```json
+{
+  "slack_event": {
+    "type": "message",
+    "channel": "C123456789",
+    "user": "U123456789",
+    "text": "deploy production",
+    "ts": "1700000000.123456"
+  },
+  "notify": true
+}
+```
+
+`slack_event` は、conductor が受け取った Slack Events API のイベントです。Slack が送らなかったフィールドは含まれません。よく使うフィールドは次のとおりです。
+
+| `type` | フィールド |
+|---|---|
+| `message` | `channel`、`user`（bot のメッセージでは `bot_id`）、`text`、`ts`、`thread_ts`（スレッドの返信）、`subtype`（編集・削除などの特殊なメッセージ）、`blocks`、`files` |
+| `app_mention` | `channel`、`user`、`text`、`ts`、`thread_ts`、`blocks` |
+| `reaction_added`、`reaction_removed` | `user`、`reaction`（絵文字の名前）、`item_user`、`event_ts`、`item`（メッセージへのリアクションでは `{"type": "message", "channel": ..., "ts": ...}`） |
 
 ## データベース
 
@@ -321,6 +511,8 @@ cargo test -p slack-event-handler -- --test-threads=1
 ```
 
 外部 service を必要とする integration test は、`TEST_REDIS_URL`、`TEST_MYSQL_URL`、`TEST_JOBWORKERP_HOST`、`TEST_WORKFLOW_URL` などの環境変数を使います。
+
+`#[ignore]` の付いた test は本物の jobworkerp プロセスを起動します。`TEST_JOBWORKERP_ALL_IN_ONE_BIN` に jobworkerp の `all-in-one` バイナリを指定し（`protoc` を `PATH` に置く）、`-- --ignored --test-threads=1` で実行します。
 
 ## Docker
 

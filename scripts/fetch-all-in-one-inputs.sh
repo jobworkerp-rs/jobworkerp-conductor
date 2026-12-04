@@ -25,7 +25,7 @@ source "${SCRIPT_DIR}/lib/fetch-pinned.sh"
 source "${SCRIPT_DIR}/lib/protoc-release.sh"
 
 # Update together with the SHA-256 values below.
-JOBWORKERP_VERSION=0.25.0
+JOBWORKERP_VERSION=0.26.0
 TINI_VERSION=0.19.0
 TINI_LICENSE_SHA256=e5f46bca81266bdd511cf08018d66866870531794569c04f9b45f50dd23c28b0
 
@@ -48,13 +48,13 @@ case "${arch}" in
   amd64)
     target=x86_64-unknown-linux-gnu
     protoc_platform=Linux-x86_64
-    jobworkerp_sha256=440aa1a79cacde0f34f7852f912e91d047040d29190824d845b679670bbac492
+    jobworkerp_sha256=722686d4f8a0c2bfcdd6ec5d7da1ddc04095e3d7cb2a430d30706a030c608a74
     tini_sha256=c5b0666b4cb676901f90dfcb37106783c5fe2077b04590973b885950611b30ee
     ;;
   arm64)
     target=aarch64-unknown-linux-gnu
     protoc_platform=Linux-aarch64
-    jobworkerp_sha256=bef5d21ce9084ecc66c8c7083bc4c12d7606c0385191d053d552c0d46a23935f
+    jobworkerp_sha256=9f0533720cb4faa8a5e0b598b2c4ff62e328891e9f76274d82e59ad2c27aa5ae
     tini_sha256=eae1d3aa50c48fb23b8cbdf4e369d0910dfc538566bfd09df89a774aa84a48b9
     ;;
   *)

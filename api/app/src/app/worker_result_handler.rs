@@ -1,3 +1,4 @@
+use crate::app::cache_invalidation::clear_cached_lookups;
 use anyhow::Result;
 use async_trait::async_trait;
 use infra::error::UiEventHandlerError;
@@ -227,15 +228,29 @@ impl WorkerResultHandlerApp for WorkerResultHandlerAppImpl {
     ) -> Result<bool> {
         if let Some(w) = worker_result_handler {
             Self::validate_execution_target(w)?;
+            // An update may rename the entity, so lookups cached under the
+            // previous name go stale as well.
+            let previous_name = match self.worker_result_handler_repository().find(id).await {
+                Ok(found) => found.and_then(|found| found.data).map(|data| data.name),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to read worker_result_handler {} before updating; a lookup cached \
+                         under its previous name may stay stale until it expires: {:?}",
+                        id.value,
+                        e
+                    );
+                    None
+                }
+            };
             let pool = self.worker_result_handler_repository().db_pool();
             let mut tx = pool.begin().await.map_err(UiEventHandlerError::DBError)?;
             self.worker_result_handler_repository()
                 .update(&mut *tx, id, w)
                 .await?;
             tx.commit().await.map_err(UiEventHandlerError::DBError)?;
-            // clear memory cache
-            let k = Arc::new(Self::find_cache_key(&id.value));
-            let _ = self.delete_cache(&k).await;
+            let mut names = vec![w.name.as_str()];
+            names.extend(previous_name.as_deref());
+            self.clear_cached(id, &names).await;
 
             // 🚀 Phase 4: 更新イベント通知
             let event = shared::config_events_proto::ConfigChangeEventWrapper::create_worker_result_handler_updated(
@@ -253,9 +268,7 @@ impl WorkerResultHandlerApp for WorkerResultHandlerAppImpl {
 
             Ok(true)
         } else {
-            // clear memory cache
-            let k = Arc::new(Self::find_cache_key(&id.value));
-            let _ = self.delete_cache(&k).await;
+            self.clear_cached(id, &[]).await;
 
             // all empty, no update
             Ok(false)
@@ -271,8 +284,13 @@ impl WorkerResultHandlerApp for WorkerResultHandlerAppImpl {
 
         match r {
             Ok(true) => {
-                let k = Arc::new(Self::find_cache_key(&id.value));
-                let _ = self.delete_cache(&k).await;
+                let name = existing
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|found| found.data.as_ref())
+                    .map(|data| data.name.as_str());
+                self.clear_cached(id, name.as_slice()).await;
 
                 // 🚀 Phase 4: 削除イベント通知
                 if let Ok(Some(existing_data)) = existing {
@@ -294,6 +312,19 @@ impl WorkerResultHandlerApp for WorkerResultHandlerAppImpl {
             }
             other => other,
         }
+    }
+}
+
+impl WorkerResultHandlerAppImpl {
+    /// Drops the cached lookups by id and by each of `names`.
+    async fn clear_cached(&self, id: &WorkerResultHandlerId, names: &[&str]) {
+        clear_cached_lookups::<_, WorkerResultHandler>(
+            self,
+            Self::find_cache_key(&id.value),
+            names,
+            Self::find_by_name_cache_key,
+        )
+        .await;
     }
 }
 

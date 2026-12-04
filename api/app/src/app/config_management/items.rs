@@ -8,7 +8,7 @@ use infra::infra::slack_event_handler::rows::{
     reaction_operation_from_str, reaction_operation_to_db,
 };
 use jobworkerp_handler::settings::{
-    JobWorkerpSetting, SlackHandlerSettingItem, WorkflowSettingItem,
+    JobWorkerpSetting, ServerNames, SlackHandlerSettingItem, WorkflowSettingItem,
 };
 use proto::jobworkerp_conductor::data::{
     cron_scheduler_data, slack_event_handler_data, worker_result_handler_data, CronSchedulerData,
@@ -99,14 +99,38 @@ pub fn server_data(item: &JobWorkerpSetting, now: i64) -> Result<JobworkerpServe
     })
 }
 
+/// A scheduler as written to the settings file, and the servers it ran on that no longer exist
+/// and were left out of it.
+#[derive(Debug)]
+pub struct ExportedScheduler {
+    pub item: WorkflowSettingItem,
+    pub omitted: Vec<JobworkerpServerId>,
+}
+
+/// Fails when none of the scheduler's servers exists any more: the item could not be imported.
 pub fn scheduler_item(
     data: &CronSchedulerData,
     names: &impl Fn(i64) -> Option<String>,
-) -> Result<WorkflowSettingItem> {
+) -> Result<ExportedScheduler> {
     use cron_scheduler_data::ExecutionTarget as T;
+    let mut found = Vec::new();
+    let mut omitted = Vec::new();
+    for id in &data.jobworkerp_server_ids {
+        match names(id.value) {
+            Some(name) => found.push(name),
+            None => omitted.push(*id),
+        }
+    }
+    if found.is_empty() {
+        let ids: Vec<String> = omitted.iter().map(|id| id.value.to_string()).collect();
+        return Err(anyhow!(
+            "jobworkerp server {} does not exist",
+            ids.join(", ")
+        ));
+    }
     let mut item = WorkflowSettingItem {
         name: data.name.clone(),
-        jobworkerp: server_name(data.jobworkerp_server_id.as_ref(), names)?,
+        jobworkerp: ServerNames::from_names(found),
         crontab: Some(data.crontab.clone()),
         args: data.args.clone(),
         job_timeout_sec: data.job_timeout_sec,
@@ -119,12 +143,13 @@ pub fn scheduler_item(
         Some(T::Workflow(w)) => set_target(&mut item, None, Some(w)),
         None => {}
     }
-    Ok(item)
+    Ok(ExportedScheduler { item, omitted })
 }
 
+/// `servers` are the item's server names resolved to ids, in the item's order.
 pub fn scheduler_data(
     item: &WorkflowSettingItem,
-    server: JobworkerpServerId,
+    servers: Vec<JobworkerpServerId>,
     now: i64,
 ) -> Result<CronSchedulerData> {
     use cron_scheduler_data::ExecutionTarget as T;
@@ -139,7 +164,8 @@ pub fn scheduler_data(
     )?;
     Ok(CronSchedulerData {
         name: item.name.clone(),
-        jobworkerp_server_id: Some(server),
+        jobworkerp_server_id: servers.first().copied(),
+        jobworkerp_server_ids: servers,
         crontab,
         enabled: item.is_enabled(),
         description: non_empty(&item.description),
@@ -159,7 +185,10 @@ pub fn listener_item(
     use worker_result_handler_data::ExecutionTarget as T;
     let mut item = WorkflowSettingItem {
         name: data.name.clone(),
-        jobworkerp: server_name(data.process_jobworkerp_server_id.as_ref(), names)?,
+        jobworkerp: ServerNames::One(server_name(
+            data.process_jobworkerp_server_id.as_ref(),
+            names,
+        )?),
         listen_jobworkerp: Some(server_name(
             data.listen_jobworkerp_server_id.as_ref(),
             names,
@@ -373,31 +402,81 @@ mod tests {
                 updated_at: NOW,
                 ..Default::default()
             };
-            let item = scheduler_item(&data, &names).unwrap();
-            assert_eq!(item.jobworkerp, "main");
-            assert_eq!(scheduler_data(&item, SERVER, NOW).unwrap(), data);
+            let data = CronSchedulerData {
+                jobworkerp_server_ids: vec![SERVER],
+                ..data
+            };
+            let exported = scheduler_item(&data, &names).unwrap();
+            assert!(exported.omitted.is_empty());
+            assert_eq!(exported.item.jobworkerp, ServerNames::from("main"));
+            assert_eq!(
+                scheduler_data(&exported.item, vec![SERVER], NOW).unwrap(),
+                data
+            );
         }
+    }
+
+    fn scheduler_on(servers: &[JobworkerpServerId]) -> CronSchedulerData {
+        CronSchedulerData {
+            name: "nightly".to_string(),
+            jobworkerp_server_id: servers.first().copied(),
+            jobworkerp_server_ids: servers.to_vec(),
+            crontab: "0 0 3 * * *".to_string(),
+            enabled: true,
+            execution_target: Some(cron_scheduler_data::ExecutionTarget::Worker(
+                WorkerExecution {
+                    worker_name: "w".to_string(),
+                    r#using: None,
+                },
+            )),
+            created_at: NOW,
+            updated_at: NOW,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scheduler_on_several_servers_round_trips_as_an_array() {
+        let data = scheduler_on(&[OTHER, SERVER]);
+        let exported = scheduler_item(&data, &names).unwrap();
+        assert_eq!(
+            exported.item.jobworkerp,
+            ServerNames::Many(vec!["other".to_string(), "main".to_string()])
+        );
+        assert_eq!(
+            scheduler_data(&exported.item, vec![OTHER, SERVER], NOW).unwrap(),
+            data
+        );
+    }
+
+    #[test]
+    fn servers_that_no_longer_exist_are_omitted_from_the_export() {
+        let gone = JobworkerpServerId { value: 99 };
+        let exported = scheduler_item(&scheduler_on(&[gone, SERVER]), &names).unwrap();
+        assert_eq!(exported.item.jobworkerp, ServerNames::from("main"));
+        assert_eq!(exported.omitted, [gone]);
+        assert!(scheduler_item(&scheduler_on(&[gone]), &names).is_err());
     }
 
     #[test]
     fn scheduler_needs_a_crontab_and_a_target() {
         let item = WorkflowSettingItem {
             name: "x".to_string(),
-            jobworkerp: "main".to_string(),
+            jobworkerp: ServerNames::from("main"),
             crontab: Some("0 0 * * * *".to_string()),
             ..Default::default()
         };
-        assert!(scheduler_data(&item, SERVER, NOW).is_err());
+        assert!(scheduler_data(&item, vec![SERVER], NOW).is_err());
         let with_target = WorkflowSettingItem {
             worker_name: Some("w".to_string()),
             ..item.clone()
         };
-        assert!(scheduler_data(&with_target, SERVER, NOW).is_ok());
+        assert!(scheduler_data(&with_target, vec![SERVER], NOW).is_ok());
         let no_crontab = WorkflowSettingItem {
             crontab: None,
             ..with_target
         };
-        assert!(scheduler_data(&no_crontab, SERVER, NOW).is_err());
+        assert!(scheduler_data(&no_crontab, vec![SERVER], NOW).is_err());
     }
 
     #[test]
@@ -422,7 +501,7 @@ mod tests {
         };
         let item = listener_item(&data, &names).unwrap();
         assert_eq!(item.listen_jobworkerp.as_deref(), Some("other"));
-        assert_eq!(item.jobworkerp, "main");
+        assert_eq!(item.jobworkerp, ServerNames::from("main"));
         assert_eq!(listener_data(&item, OTHER, SERVER, NOW).unwrap(), data);
     }
 
@@ -430,7 +509,7 @@ mod tests {
     fn listener_needs_both_servers_named() {
         let item = WorkflowSettingItem {
             name: "on-result".to_string(),
-            jobworkerp: "main".to_string(),
+            jobworkerp: ServerNames::from("main"),
             listen_worker_name: Some("source".to_string()),
             worker_name: Some("w".to_string()),
             ..Default::default()
@@ -514,6 +593,7 @@ mod tests {
         let data = CronSchedulerData {
             name: "orphan".to_string(),
             jobworkerp_server_id: Some(JobworkerpServerId { value: 99 }),
+            jobworkerp_server_ids: vec![JobworkerpServerId { value: 99 }],
             crontab: "0 0 * * * *".to_string(),
             ..Default::default()
         };

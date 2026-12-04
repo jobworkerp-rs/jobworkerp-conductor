@@ -14,6 +14,8 @@ pub enum UiEventHandlerError {
     NotFound(String),
     #[error("AlreadyExists({0})")]
     AlreadyExists(String),
+    #[error("InvalidArgument({0})")]
+    InvalidArgument(String),
     #[error("FailedPrecondition({0})")]
     FailedPrecondition(String),
     #[error("Unimplemented({0})")]

@@ -1,7 +1,8 @@
 # shellcheck shell=bash disable=SC2034 # the variables are read by the scripts sourcing this file
-# The protoc release pinned for the whole project: install-protoc.sh installs
-# it on every build runner, and fetch-all-in-one-inputs.sh ships it in the
-# all-in-one image, where jobworkerp compiles runner schemas at run time.
+# The protoc release fetch-all-in-one-inputs.sh ships in the all-in-one image,
+# where jobworkerp compiles runner schemas at run time. It must equal the one
+# the build installs through sutr-app/portable-binary-release/install-protoc;
+# the internal CI compares the two.
 #
 # Kept compatible with the bash 3.2 shipped with macOS.
 

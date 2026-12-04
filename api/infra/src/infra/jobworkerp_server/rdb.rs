@@ -123,6 +123,28 @@ pub trait JobworkerpServerRepository: UseRdbPool + UseIdGenerator + Sync + Send 
             .map(|r| r.map(|r2| r2.to_proto()))
     }
 
+    /// The stored ones of `ids`, in no particular order. Meant for short lists (a scheduler's
+    /// servers): every id is one bind of a single query.
+    async fn find_list_by_ids(&self, ids: &[JobworkerpServerId]) -> Result<Vec<JobworkerpServer>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query =
+            sqlx::QueryBuilder::<Rdb>::new("SELECT * FROM `jobworkerp_server` WHERE `id` IN (");
+        let mut binds = query.separated(", ");
+        for id in ids {
+            binds.push_bind(id.value);
+        }
+        query.push(")");
+        query
+            .build_query_as::<JobworkerpServerRow>()
+            .fetch_all(self.db_pool())
+            .await
+            .map(|rows| rows.iter().map(JobworkerpServerRow::to_proto).collect())
+            .map_err(UiEventHandlerError::DBError)
+            .context("error in find_list_by_ids")
+    }
+
     async fn find_by_name(&self, name: &str) -> Result<Option<JobworkerpServer>> {
         self.find_by_name_tx(self.db_pool(), name)
             .await
@@ -243,7 +265,7 @@ mod test {
     use infra_utils::infra::rdb::UseRdbPool;
     use proto::jobworkerp_conductor::data::JobworkerpServer;
     use proto::jobworkerp_conductor::data::JobworkerpServerData;
-    // use proto::jobworkerp_conductor::data::JobworkerpServerId;
+    use proto::jobworkerp_conductor::data::JobworkerpServerId;
     // use sqlx::Pool;
 
     async fn _test_repository(pool: &'static RdbPool) -> Result<()> {
@@ -274,6 +296,12 @@ mod test {
         // find
         let found = repository.find(&id1).await?;
         assert_eq!(Some(&expect), found.as_ref());
+        let missing = JobworkerpServerId { value: -1 };
+        assert_eq!(
+            repository.find_list_by_ids(&[missing, id1]).await?,
+            vec![expect.clone()]
+        );
+        assert!(repository.find_list_by_ids(&[]).await?.is_empty());
 
         // update
         tx = db.begin().await.context("error in test")?;

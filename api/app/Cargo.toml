@@ -21,14 +21,20 @@ jobworkerp-client = { path = "../../modules/jobworkerp-client" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 envy = { workspace = true }
+futures = { workspace = true }
 regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 stretto = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
 toml = { workspace = true }
+tonic = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 sqlx = { workspace = true }
-tokio = { workspace = true }
+tempfile = "3"
 
 [features]
 mysql = ["infra/mysql", "infra-utils/mysql"]

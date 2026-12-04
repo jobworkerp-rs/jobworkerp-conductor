@@ -6,6 +6,7 @@ pub mod grpc_endpoint;
 pub mod initialization;
 pub mod local_config_store;
 pub mod notification;
+pub mod secret;
 pub mod triggered_execution;
 pub mod validation;
 pub mod worker_registration;

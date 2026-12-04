@@ -45,11 +45,12 @@ impl JobResultListenerSetting {
         workflow_setting_item: WorkflowSettingItem,
         jobworkerp_map: &HashMap<String, Arc<JobworkerpClientWrapper>>,
     ) -> Result<Self> {
+        let jobworkerp_name = workflow_setting_item.jobworkerp.single()?;
         let jobworkerp_address = jobworkerp_map
-            .get(&workflow_setting_item.jobworkerp)
+            .get(jobworkerp_name)
             .ok_or(anyhow::anyhow!(
                 "jobworkerp not found:{} from {:#?}",
-                workflow_setting_item.jobworkerp,
+                jobworkerp_name,
                 workflow_setting_item,
             ))?
             .clone();
@@ -95,10 +96,111 @@ impl JobResultListenerSetting {
     }
 }
 
+/// The jobworkerp servers an item runs on, by name: one name, or (for schedulers in the DB-driven
+/// mode) an array of names. Written back in the form it was read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
+pub enum ServerNames {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Default for ServerNames {
+    fn default() -> Self {
+        ServerNames::One(String::new())
+    }
+}
+
+impl From<&str> for ServerNames {
+    fn from(name: &str) -> Self {
+        ServerNames::One(name.to_string())
+    }
+}
+
+impl ServerNames {
+    /// One name as a string, several as an array, so a one-server item reads as before.
+    pub fn from_names(mut names: Vec<String>) -> Self {
+        if names.len() == 1 {
+            ServerNames::One(names.remove(0))
+        } else {
+            ServerNames::Many(names)
+        }
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            ServerNames::One(name) => vec![name.as_str()],
+            ServerNames::Many(names) => names.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// The only server, for items that run on one: result handlers, and every item of the legacy
+    /// (TOML-driven) mode.
+    pub fn single(&self) -> Result<&str> {
+        match self.names().as_slice() {
+            [name] => Ok(name),
+            names => Err(anyhow::anyhow!(
+                "only one jobworkerp server can be given here, got {names:?}"
+            )),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ServerNames {
+    // Hand-written rather than `untagged`: an empty array must be rejected, and a wrong type
+    // keeps serde's "invalid type: ..., expected ..." message with what was found.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const EXPECTED: &str = "a jobworkerp server name or an array of names";
+        struct NamesVisitor;
+        impl<'de> serde::de::Visitor<'de> for NamesVisitor {
+            type Value = ServerNames;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(EXPECTED)
+            }
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<ServerNames, E> {
+                Ok(ServerNames::One(name.to_string()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ServerNames, A::Error> {
+                let mut names = Vec::new();
+                while let Some(name) = seq.next_element::<NameOnly>()? {
+                    names.push(name.0);
+                }
+                if names.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "the array of jobworkerp server names must not be empty",
+                    ));
+                }
+                Ok(ServerNames::Many(names))
+            }
+        }
+        /// An array element: a string, with the same message as the whole value otherwise.
+        struct NameOnly(String);
+        impl<'de> serde::Deserialize<'de> for NameOnly {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct NameVisitor;
+                impl serde::de::Visitor<'_> for NameVisitor {
+                    type Value = NameOnly;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str(EXPECTED)
+                    }
+                    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<NameOnly, E> {
+                        Ok(NameOnly(name.to_string()))
+                    }
+                }
+                d.deserialize_str(NameVisitor)
+            }
+        }
+        deserializer.deserialize_any(NamesVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct WorkflowSettingItem {
     pub name: String,
-    pub jobworkerp: String,
+    pub jobworkerp: ServerNames,
     #[serde(default)]
     pub workflow_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -221,13 +323,10 @@ impl SchedulerSetting {
                 item.name
             ));
         }
+        let jobworkerp_name = item.jobworkerp.single()?;
         let jobworkerp = jobworkerp_map
-            .get(&item.jobworkerp)
-            .ok_or(anyhow::anyhow!(
-                "jobworkerp not found:{} from {:#?}",
-                item.jobworkerp,
-                item.jobworkerp,
-            ))?
+            .get(jobworkerp_name)
+            .ok_or(anyhow::anyhow!("jobworkerp not found:{}", jobworkerp_name))?
             .clone();
         Ok(SchedulerSetting {
             name: item.name,
@@ -454,6 +553,106 @@ crontab = "0 0 * * * *"
         .unwrap();
         assert!(file.jobworkerp.is_empty());
         assert_eq!(file.schedulers.unwrap().len(), 1);
+    }
+
+    fn scheduler_servers(value: &str) -> Result<ServerNames> {
+        let toml = format!(
+            "[[schedulers]]\nname = \"job\"\njobworkerp = {value}\nworker_name = \"w\"\ncrontab = \"0 0 * * * *\"\n"
+        );
+        WorkflowSettingFile::parse(&toml).map(|file| file.schedulers.unwrap().remove(0).jobworkerp)
+    }
+
+    #[test]
+    fn servers_are_a_name_or_an_array_of_names() {
+        assert_eq!(
+            scheduler_servers("\"a\"").unwrap(),
+            ServerNames::One("a".to_string())
+        );
+        let many = scheduler_servers("[\"a\", \"b\"]").unwrap();
+        assert_eq!(
+            many,
+            ServerNames::Many(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(many.names(), ["a", "b"]);
+    }
+
+    #[test]
+    fn servers_reject_an_empty_array_and_other_types_clearly() {
+        let empty = format!("{:#}", scheduler_servers("[]").unwrap_err());
+        assert!(empty.contains("must not be empty"), "{empty}");
+        for value in ["1", "[1]", "{ name = \"a\" }"] {
+            let error = format!("{:#}", scheduler_servers(value).unwrap_err());
+            assert!(
+                error.contains("a jobworkerp server name or an array of names"),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn servers_are_written_back_as_they_were_read() {
+        for value in ["\"a\"", "[\"a\", \"b\"]"] {
+            let servers = scheduler_servers(value).unwrap();
+            let item = WorkflowSettingItem {
+                name: "job".to_string(),
+                jobworkerp: servers.clone(),
+                ..Default::default()
+            };
+            let file = WorkflowSettingFile {
+                jobworkerp: vec![],
+                listeners: None,
+                schedulers: Some(vec![item]),
+                slack_handlers: None,
+            };
+            let written = toml::to_string_pretty(&file).unwrap();
+            let again = WorkflowSettingFile::parse(&written).unwrap();
+            assert_eq!(
+                again.schedulers.unwrap()[0].jobworkerp,
+                servers,
+                "{written}"
+            );
+        }
+        assert_eq!(
+            ServerNames::from_names(vec!["a".to_string()]),
+            ServerNames::One("a".to_string())
+        );
+    }
+
+    #[test]
+    fn listeners_and_legacy_schedulers_take_one_server() {
+        let two = ServerNames::Many(vec!["a".to_string(), "b".to_string()]);
+        let error = format!("{:#}", two.single().unwrap_err());
+        assert!(error.contains("one jobworkerp server"), "{error}");
+        assert_eq!(
+            ServerNames::Many(vec!["a".to_string()]).single().unwrap(),
+            "a"
+        );
+
+        let scheduler = WorkflowSettingItem {
+            name: "job".to_string(),
+            jobworkerp: two.clone(),
+            worker_name: Some("w".to_string()),
+            crontab: Some("0 0 * * * *".to_string()),
+            ..Default::default()
+        };
+        let error = SchedulerSetting::new_from(scheduler, &HashMap::new()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("one jobworkerp server"),
+            "{error:#}"
+        );
+        let listener = WorkflowSettingItem {
+            name: "listener".to_string(),
+            jobworkerp: two,
+            listen_jobworkerp: Some("a".to_string()),
+            listen_worker_name: Some("w".to_string()),
+            worker_name: Some("w".to_string()),
+            ..Default::default()
+        };
+        let error = JobResultListenerSetting::new_from(listener, &HashMap::new()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("one jobworkerp server"),
+            "{error:#}"
+        );
     }
 
     #[test]

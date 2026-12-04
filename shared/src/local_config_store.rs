@@ -628,22 +628,20 @@ impl LocalConfigStore {
     pub fn validate_consistency(&self) -> Result<()> {
         for scheduler in self.cron_schedulers.values() {
             if let Some(data) = &scheduler.data {
-                let server_id = data.jobworkerp_server_id.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "CronScheduler '{}' has missing jobworkerp_server_id",
-                        data.name
-                    )
-                })?;
-                let server_exists = self
-                    .jobworkerp_servers
-                    .values()
-                    .any(|s| s.id.as_ref() == Some(server_id));
-                if !server_exists {
+                if data.jobworkerp_server_ids.is_empty() {
                     return Err(anyhow::anyhow!(
-                        "CronScheduler '{}' references non-existent JobworkerpServer ID: {}",
-                        data.name,
-                        server_id.value
+                        "CronScheduler '{}' has no jobworkerp server",
+                        data.name
                     ));
+                }
+                for server_id in &data.jobworkerp_server_ids {
+                    if self.get_jobworkerp_server(server_id).is_none() {
+                        return Err(anyhow::anyhow!(
+                            "CronScheduler '{}' references non-existent JobworkerpServer ID: {}",
+                            data.name,
+                            server_id.value
+                        ));
+                    }
                 }
             }
         }
@@ -862,5 +860,48 @@ impl LocalConfigStats {
             + self.worker_result_handler_count
             + self.jobworkerp_server_count
             + self.slack_event_handler_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::jobworkerp_conductor::data::{CronSchedulerData, JobworkerpServerData};
+
+    fn store(scheduler_servers: &[i64]) -> LocalConfigStore {
+        let mut store = LocalConfigStore::new();
+        store
+            .upsert_jobworkerp_server(JobworkerpServer {
+                id: Some(JobworkerpServerId { value: 1 }),
+                data: Some(JobworkerpServerData {
+                    name: "one".to_string(),
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        let servers: Vec<_> = scheduler_servers
+            .iter()
+            .map(|&value| JobworkerpServerId { value })
+            .collect();
+        store
+            .upsert_cron_scheduler(CronScheduler {
+                id: Some(CronSchedulerId { value: 10 }),
+                data: Some(CronSchedulerData {
+                    name: "nightly".to_string(),
+                    jobworkerp_server_id: servers.first().copied(),
+                    jobworkerp_server_ids: servers,
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn consistency_checks_every_server_of_a_scheduler() {
+        assert!(store(&[1]).validate_consistency().is_ok());
+        let error = store(&[1, 2]).validate_consistency().unwrap_err();
+        assert!(error.to_string().contains("ID: 2"), "{error}");
+        assert!(store(&[]).validate_consistency().is_err());
     }
 }

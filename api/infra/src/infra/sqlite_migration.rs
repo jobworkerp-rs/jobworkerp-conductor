@@ -485,6 +485,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_baseline_database_gets_the_node_tables_and_keeps_its_servers() {
+        let db = TestDb::new();
+        let pool = db.pool().await;
+        exec(&pool, BASELINE_SCHEMA).await;
+        exec(
+            &pool,
+            "INSERT INTO jobworkerp_server (id, name, host, port, ssl_enabled, enabled, created_at, updated_at) \
+             VALUES (1, 'local', '127.0.0.1', '9000', 0, 1, 10, 10)",
+        )
+        .await;
+
+        migrate(&pool).await.unwrap();
+
+        let tables = user_tables(&pool).await.unwrap();
+        assert!(tables.contains("jobworkerp_node"), "{tables:?}");
+        assert!(tables.contains("jobworkerp_node_registrar"), "{tables:?}");
+        let name: String = sqlx::query_scalar("SELECT name FROM jobworkerp_server WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(name, "local");
+    }
+
+    async fn cron_scheduler_servers(pool: &SqlitePool) -> Vec<(i64, i64, i64)> {
+        sqlx::query_as(
+            "SELECT cron_scheduler_id, jobworkerp_server_id, position \
+             FROM cron_scheduler_server ORDER BY cron_scheduler_id, position",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn untracked_legacy_schedules_get_their_server_as_the_only_target() {
+        let db = TestDb::new();
+        let pool = db.pool().await;
+        exec(&pool, LEGACY_SCHEMA).await;
+        exec(
+            &pool,
+            "INSERT INTO `cron_scheduler` VALUES (12, 'hourly', 7, 'file:///h.yaml', NULL, '0 0 * * * *', 0, NULL, 30, 31)",
+        )
+        .await;
+
+        migrate(&pool).await.unwrap();
+
+        assert_eq!(
+            cron_scheduler_servers(&pool).await,
+            [(11, 1, 0), (12, 7, 0)]
+        );
+        let row: (String, i64, bool) = sqlx::query_as(
+            "SELECT name, jobworkerp_server_id, enabled FROM cron_scheduler WHERE id = 12",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("hourly".to_string(), 7, false));
+    }
+
+    #[tokio::test]
+    async fn baseline_schedules_get_their_server_as_the_only_target() {
+        let db = TestDb::new();
+        let pool = db.pool().await;
+        exec(&pool, BASELINE_SCHEMA).await;
+        exec(
+            &pool,
+            "INSERT INTO cron_scheduler (id, name, jobworkerp_server_id, workflow_url, crontab, enabled, created_at, updated_at) \
+             VALUES (21, 'baseline', 3, 'file:///b.yaml', '0 0 * * * *', 1, 40, 41)",
+        )
+        .await;
+
+        migrate(&pool).await.unwrap();
+
+        assert_eq!(cron_scheduler_servers(&pool).await, [(21, 3, 0)]);
+    }
+
+    #[tokio::test]
     async fn rerun_on_migrated_database_is_a_no_op() {
         let db = TestDb::new();
         let pool = db.pool().await;

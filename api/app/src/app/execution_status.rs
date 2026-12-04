@@ -12,11 +12,13 @@ use infra::infra::jobworkerp_server::rdb::{
 use infra_utils::infra::rdb::UseRdbPool;
 use jobworkerp_client::client::wrapper::JobworkerpClientWrapper;
 use jobworkerp_client::command::to_request;
-use jobworkerp_client::jobworkerp::data::{JobId, JobProcessingStatus, ResultStatus};
+use jobworkerp_client::jobworkerp::data::{
+    JobId, JobProcessingStatus, JobResultData, ResultStatus,
+};
 use jobworkerp_client::jobworkerp::service::FindListByJobIdRequest;
 use proto::jobworkerp_conductor::data::{
     ExecutionRef, ExecutionRefId, ExecutionRuntimeStatus, ExecutionSourceType,
-    ExecutionStatusSource, ResolvedExecutionStatus,
+    ExecutionStatusSource, JobworkerpServerId, ResolvedExecutionStatus,
 };
 use shared::{ExecutionPlan, ExecutionRefRecorder, SharedExecutionRefRecorder};
 use std::collections::HashMap;
@@ -91,28 +93,40 @@ pub trait ExecutionStatusApp:
     /// Count of refs matching `filter` (for pager totals).
     async fn count_list(&self, filter: ExecutionRefListFilter) -> Result<i64>;
 
-    /// Manually trigger one execution of a configured source (Cron only in MVP). Creates the
-    /// pending ExecutionRef first (failure aborts before enqueue), enqueues, and returns as soon as
-    /// the job_id is known; terminal monitoring runs in a detached task. `args_json` replaces the
-    /// configured args when present.
+    /// Manually trigger one execution of a configured source (Cron only in MVP) on `server`, or
+    /// on every enabled server of the source when `server` is `None`. Creates the pending
+    /// ExecutionRefs first, all in one transaction (failure aborts before any enqueue), enqueues
+    /// on the servers at once, and returns as soon as their job_ids are known; terminal monitoring
+    /// runs in detached tasks. `args_json` replaces the configured args when present. The results
+    /// follow the source's server order and share one `triggered_at`.
     async fn trigger_execution(
         &self,
         source_type: ExecutionSourceType,
         source_id: i64,
         args_json: Option<String>,
-    ) -> Result<TriggerOutcome>;
+        server: Option<JobworkerpServerId>,
+    ) -> Result<Vec<TriggerResult>>;
 
-    /// Re-run the source an existing ExecutionRef points at, using the source's current config
-    /// (args are NOT carried over from the original ref — it does not persist them). Cron only;
-    /// other source types and a missing ref are rejected. A shortcut over `trigger_execution`.
+    /// Re-run the source an existing ExecutionRef points at on the ref's server, using the
+    /// source's current config (args are NOT carried over from the original ref — it does not
+    /// persist them). Cron only; other source types and a missing ref are rejected, and a source
+    /// or server that is gone, disabled or no longer the source's is a `FailedPrecondition`.
     async fn re_execute(&self, id: &ExecutionRefId) -> Result<TriggerOutcome>;
 }
 
-/// Result of a manual trigger / re-execute: the created ref id plus the runtime status observed
-/// right after enqueue (usually PENDING/RUNNING).
+/// Result of a manual trigger / re-execute on one server: the created ref id plus the runtime
+/// status observed right after enqueue (usually PENDING/RUNNING).
+#[derive(Debug)]
 pub struct TriggerOutcome {
     pub execution_ref_id: Option<ExecutionRefId>,
     pub status: ExecutionRuntimeStatus,
+}
+
+/// The execution of a manual trigger on one server.
+#[derive(Debug)]
+pub struct TriggerResult {
+    pub jobworkerp_server_id: JobworkerpServerId,
+    pub outcome: TriggerOutcome,
 }
 
 /// Outcome of a single-ref delete. Separated from a bare `bool` so the gRPC layer can map the
@@ -124,13 +138,22 @@ pub enum DeleteResult {
     NotTerminal,
 }
 
-/// Build the gRPC endpoint string for a jobworkerp server from its data. Shared by `client_for`
-/// (which then opens a client) and the manual-trigger source resolver (which only needs the string).
-pub(crate) fn server_endpoint(
+use shared::grpc_endpoint::server_endpoint;
+
+/// Opens a client to a jobworkerp server. Every connection of this crate to a
+/// registered server goes through here, so they share the time limit
+/// ([`shared::workflow_executor::RESPONSE_TIMEOUT`]).
+pub(crate) async fn connect_server(
     data: &proto::jobworkerp_conductor::data::JobworkerpServerData,
-) -> String {
-    let protocol = if data.ssl_enabled { "https" } else { "http" };
-    format!("{}://{}:{}", protocol, data.host, data.port)
+) -> Result<JobworkerpClientWrapper> {
+    shared::workflow_executor::connect(&server_endpoint(data)).await
+}
+
+/// The stored result of a finished job, with the client it was read through
+/// so that the caller can decode it without connecting again.
+pub(crate) struct StoredResult {
+    pub(crate) client: JobworkerpClientWrapper,
+    pub(crate) data: JobResultData,
 }
 
 /// A finished execution that may be physically deleted. Refs whose runtime status cannot be
@@ -215,10 +238,19 @@ impl ExecutionStatusAppImpl {
             .await?
             .context("jobworkerp server not found")?;
         let data = server.data.context("jobworkerp server data is missing")?;
-        JobworkerpClientWrapper::new(&server_endpoint(&data), None).await
+        connect_server(&data).await
     }
 
     async fn resolve_status(&self, execution_ref: ExecutionRef) -> ExecutionRuntimeStatus {
+        self.resolve_with_result(execution_ref).await.0
+    }
+
+    /// The runtime status of an execution and, when it has one, its stored
+    /// result.
+    pub(crate) async fn resolve_with_result(
+        &self,
+        execution_ref: ExecutionRef,
+    ) -> (ExecutionRuntimeStatus, Option<StoredResult>) {
         // Without a job_id there is nothing to query jobworkerp with, so the status is resolved from
         // the ref alone (see `resolve_jobidless_status` for the case breakdown).
         let Some(job_id_value) = execution_ref.job_id else {
@@ -226,25 +258,20 @@ impl ExecutionStatusAppImpl {
                 execution_ref.enqueue_error.as_deref(),
                 execution_ref.result_status,
             );
-            return ExecutionRuntimeStatus {
+            let status = ExecutionRuntimeStatus {
                 execution_ref: Some(execution_ref),
                 resolved_status,
                 status_source: ExecutionStatusSource::ExecutionRef as i32,
                 observed_at: Self::now(),
                 detail: Some(detail),
             };
+            return (status, None);
         };
 
         let client = match self.client_for(&execution_ref).await {
             Ok(client) => client,
             Err(e) => {
-                return ExecutionRuntimeStatus {
-                    execution_ref: Some(execution_ref),
-                    resolved_status: ResolvedExecutionStatus::Unavailable as i32,
-                    status_source: ExecutionStatusSource::Unavailable as i32,
-                    observed_at: Self::now(),
-                    detail: Some(e.to_string()),
-                };
+                return (Self::unavailable(execution_ref, &e), None);
             }
         };
 
@@ -261,23 +288,18 @@ impl ExecutionStatusAppImpl {
         {
             Ok(response) => {
                 if let Some(status) = response.into_inner().status {
-                    return ExecutionRuntimeStatus {
+                    let status = ExecutionRuntimeStatus {
                         execution_ref: Some(execution_ref),
                         resolved_status: map_processing_status(status),
                         status_source: ExecutionStatusSource::JobProcessingStatus as i32,
                         observed_at: Self::now(),
                         detail: None,
                     };
+                    return (status, None);
                 }
             }
             Err(e) => {
-                return ExecutionRuntimeStatus {
-                    execution_ref: Some(execution_ref),
-                    resolved_status: ResolvedExecutionStatus::Unavailable as i32,
-                    status_source: ExecutionStatusSource::Unavailable as i32,
-                    observed_at: Self::now(),
-                    detail: Some(e.to_string()),
-                };
+                return (Self::unavailable(execution_ref, &e), None);
             }
         }
 
@@ -286,62 +308,65 @@ impl ExecutionStatusAppImpl {
                 value: job_id_value,
             }),
         };
-        match client
+        let found = match client
             .jobworkerp_client
             .job_result_client()
             .await
             .find_list_by_job_id(to_request(&metadata, request).expect("metadata should be valid"))
             .await
         {
-            Ok(response) => {
-                let mut stream = response.into_inner();
-                match stream.message().await {
-                    Ok(Some(result)) => {
-                        let status = result
-                            .data
-                            .as_ref()
-                            .map(|d| d.status())
-                            .unwrap_or(ResultStatus::OtherError);
-                        ExecutionRuntimeStatus {
-                            execution_ref: Some(execution_ref),
-                            resolved_status: map_result_status(status),
-                            status_source: ExecutionStatusSource::JobResult as i32,
-                            observed_at: Self::now(),
-                            detail: None,
-                        }
-                    }
-                    Ok(None) => {
-                        // No processing status and no stored JobResult. Prefer the terminal status
-                        // captured at execution time: a job may legitimately leave no result
-                        // (worker store_failure=false, or a cancelled PENDING job), so inferring
-                        // Succeeded unconditionally would mask failures. Fall back to inference
-                        // only for refs recorded before result_status was tracked.
-                        let (resolved_status, detail) =
-                            resolve_status_without_stored_result(execution_ref.result_status);
-                        ExecutionRuntimeStatus {
-                            execution_ref: Some(execution_ref),
-                            resolved_status,
-                            status_source: ExecutionStatusSource::ExecutionRef as i32,
-                            observed_at: Self::now(),
-                            detail: Some(detail),
-                        }
-                    }
-                    Err(e) => ExecutionRuntimeStatus {
-                        execution_ref: Some(execution_ref),
-                        resolved_status: ResolvedExecutionStatus::Unavailable as i32,
-                        status_source: ExecutionStatusSource::Unavailable as i32,
-                        observed_at: Self::now(),
-                        detail: Some(e.to_string()),
-                    },
-                }
+            Ok(response) => response.into_inner().message().await,
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(Some(result)) => {
+                let result_status = result
+                    .data
+                    .as_ref()
+                    .map(|d| d.status())
+                    .unwrap_or(ResultStatus::OtherError);
+                let status = ExecutionRuntimeStatus {
+                    execution_ref: Some(execution_ref),
+                    resolved_status: map_result_status(result_status),
+                    status_source: ExecutionStatusSource::JobResult as i32,
+                    observed_at: Self::now(),
+                    detail: None,
+                };
+                let stored = result.data.map(|data| StoredResult { client, data });
+                (status, stored)
             }
-            Err(e) => ExecutionRuntimeStatus {
-                execution_ref: Some(execution_ref),
-                resolved_status: ResolvedExecutionStatus::Unavailable as i32,
-                status_source: ExecutionStatusSource::Unavailable as i32,
-                observed_at: Self::now(),
-                detail: Some(e.to_string()),
-            },
+            Ok(None) => {
+                // No processing status and no stored JobResult. Prefer the terminal status
+                // captured at execution time: a job may legitimately leave no result
+                // (worker store_failure=false, or a cancelled PENDING job), so inferring
+                // Succeeded unconditionally would mask failures. Fall back to inference
+                // only for refs recorded before result_status was tracked.
+                let (resolved_status, detail) =
+                    resolve_status_without_stored_result(execution_ref.result_status);
+                let status = ExecutionRuntimeStatus {
+                    execution_ref: Some(execution_ref),
+                    resolved_status,
+                    status_source: ExecutionStatusSource::ExecutionRef as i32,
+                    observed_at: Self::now(),
+                    detail: Some(detail),
+                };
+                (status, None)
+            }
+            Err(e) => (Self::unavailable(execution_ref, &e), None),
+        }
+    }
+
+    /// The status of an execution whose server could not be asked.
+    fn unavailable(
+        execution_ref: ExecutionRef,
+        error: &dyn std::fmt::Display,
+    ) -> ExecutionRuntimeStatus {
+        ExecutionRuntimeStatus {
+            execution_ref: Some(execution_ref),
+            resolved_status: ResolvedExecutionStatus::Unavailable as i32,
+            status_source: ExecutionStatusSource::Unavailable as i32,
+            observed_at: Self::now(),
+            detail: Some(error.to_string()),
         }
     }
 }
@@ -356,7 +381,7 @@ fn map_processing_status(status: i32) -> i32 {
     }
 }
 
-fn map_result_status(status: ResultStatus) -> i32 {
+pub(crate) fn map_result_status(status: ResultStatus) -> i32 {
     match status {
         ResultStatus::Success => ResolvedExecutionStatus::Succeeded as i32,
         ResultStatus::Cancelled => ResolvedExecutionStatus::Cancelled as i32,
@@ -665,76 +690,59 @@ impl ExecutionStatusApp for ExecutionStatusAppImpl {
         source_type: ExecutionSourceType,
         source_id: i64,
         args_json: Option<String>,
-    ) -> Result<TriggerOutcome> {
-        // Resolve the source config (Unimplemented for non-Cron, NotFound for a missing config).
-        let resolved = self.source_resolver.resolve(source_type, source_id).await?;
+        server: Option<JobworkerpServerId>,
+    ) -> Result<Vec<TriggerResult>> {
+        // Resolve the source config (Unimplemented for non-Cron, NotFound for a missing config,
+        // InvalidArgument / FailedPrecondition for servers that cannot run it).
+        let resolved = self
+            .source_resolver
+            .resolve(source_type, source_id, server)
+            .await?;
         // Override args replace (not merge) the configured args.
         let args = args_json.or(resolved.configured_args);
 
-        // Create the pending ExecutionRef FIRST: the manual trigger's contract is to return a
-        // cancellable id, so if recording fails we must not enqueue. Surface it as Internal.
+        // Create the pending ExecutionRefs FIRST: the manual trigger's contract is to return
+        // cancellable ids, so if recording fails we must not enqueue. Surface it as Internal.
         let now = Self::now();
-        let pending = ExecutionRef {
-            source_type: source_type as i32,
-            source_id,
-            source_name: resolved.source_name,
-            jobworkerp_server_id: Some(resolved.jobworkerp_server_id),
-            triggered_at: now,
-            created_at: now,
-            ..Default::default()
-        };
-        let id = self.create_execution_ref(&pending).await.map_err(|e| {
-            anyhow::anyhow!("failed to create pending execution_ref before enqueue: {e}")
+        let pending: Vec<ExecutionRef> = resolved
+            .servers
+            .iter()
+            .map(|(server, _)| ExecutionRef {
+                source_type: source_type as i32,
+                source_id,
+                source_name: resolved.source_name.clone(),
+                jobworkerp_server_id: Some(*server),
+                triggered_at: now,
+                created_at: now,
+                ..Default::default()
+            })
+            .collect();
+        let ids = self.create_execution_refs(&pending).await.map_err(|e| {
+            anyhow::anyhow!("failed to create pending execution_refs before enqueue: {e}")
         })?;
 
-        let plan = ExecutionPlan {
-            endpoint: resolved.endpoint,
-            target: resolved.target,
-            args,
-            job_timeout_sec: resolved.job_timeout_sec,
-        };
-
-        // Enqueue and detach terminal monitoring; returns the immediate job_id (Some) or None for a
-        // Direct-fallback runner whose job_id is only known once the spawned task resolves it.
-        match shared::spawn_and_record(self.recorder.clone(), id, plan).await {
-            Ok(Some(_job_id)) => {
-                // Streaming runner: job_id was recorded; resolve the live status (PENDING/RUNNING).
-                let status = self
-                    .find_runtime_status(&id)
-                    .await?
-                    .unwrap_or_else(|| self.running_status_without_job_id(&id, None));
-                Ok(TriggerOutcome {
-                    execution_ref_id: Some(id),
-                    status,
-                })
-            }
-            Ok(None) => {
-                // Direct fallback: job_id not yet assigned (it arrives only when the blocking
-                // execution resolves). The job is running and the conductor is awaiting its result,
-                // so report RUNNING; it is not cancellable until the job_id is recorded.
-                Ok(TriggerOutcome {
-                    execution_ref_id: Some(id),
-                    status: self.running_status_without_job_id(
-                        &id,
-                        Some("job_id pending; not cancellable until assigned".to_string()),
-                    ),
-                })
-            }
-            Err(_e) => {
-                // Enqueue failed before a job_id was assigned; spawn_and_record already recorded the
-                // enqueue_error. Report it as ENQUEUE_FAILED rather than failing the RPC.
-                Ok(TriggerOutcome {
-                    execution_ref_id: Some(id),
-                    status: ExecutionRuntimeStatus {
-                        execution_ref: self.find_execution_ref(&id).await.ok().flatten(),
-                        resolved_status: ResolvedExecutionStatus::EnqueueFailed as i32,
-                        status_source: ExecutionStatusSource::ExecutionRef as i32,
-                        observed_at: Self::now(),
-                        detail: Some("enqueue failed before job_id was assigned".to_string()),
-                    },
-                })
-            }
-        }
+        // Enqueue on every server at once; each enqueue gives up after the response limit, so a
+        // hung server does not hold back the answer.
+        let enqueues = resolved
+            .servers
+            .into_iter()
+            .zip(ids)
+            .map(|((server, endpoint), id)| {
+                let plan = ExecutionPlan {
+                    endpoint,
+                    target: resolved.target.clone(),
+                    args: args.clone(),
+                    job_timeout_sec: resolved.job_timeout_sec,
+                };
+                async move {
+                    let enqueued = shared::spawn_and_record(self.recorder.clone(), id, plan).await;
+                    TriggerResult {
+                        jobworkerp_server_id: server,
+                        outcome: self.outcome_after_enqueue(id, enqueued).await,
+                    }
+                }
+            });
+        Ok(futures::future::join_all(enqueues).await)
     }
 
     async fn re_execute(&self, id: &ExecutionRefId) -> Result<TriggerOutcome> {
@@ -751,23 +759,88 @@ impl ExecutionStatusApp for ExecutionStatusAppImpl {
             ))
             .into());
         }
-        // Re-run with the source's CURRENT config (args_json = None). If the source config has since
-        // been deleted, the resolver reports NotFound; for re-execute that means "the original ref's
-        // source no longer exists", which is a FailedPrecondition rather than a generic NotFound.
+        let server = original.jobworkerp_server_id.ok_or_else(|| {
+            UiEventHandlerError::FailedPrecondition(
+                "the original execution_ref has no jobworkerp server".to_string(),
+            )
+        })?;
+        // Re-run on the original server with the source's CURRENT config (args_json = None).
+        // Whatever keeps it from running there (the source deleted, the server removed from the
+        // source, deleted or disabled) means the original ref cannot be re-run: FailedPrecondition.
         match self
-            .trigger_execution(source_type, original.source_id, None)
+            .trigger_execution(source_type, original.source_id, None, Some(server))
             .await
         {
-            Ok(outcome) => Ok(outcome),
+            Ok(mut results) => Ok(results.remove(0).outcome),
             Err(e) => match e.downcast_ref::<UiEventHandlerError>() {
-                Some(UiEventHandlerError::NotFound(msg)) => {
-                    Err(UiEventHandlerError::FailedPrecondition(format!(
-                        "source config for the original execution_ref is gone: {msg}"
-                    ))
-                    .into())
-                }
+                Some(
+                    UiEventHandlerError::NotFound(msg) | UiEventHandlerError::InvalidArgument(msg),
+                ) => Err(UiEventHandlerError::FailedPrecondition(format!(
+                    "the original execution_ref cannot be re-run: {msg}"
+                ))
+                .into()),
                 _ => Err(e),
             },
+        }
+    }
+}
+
+impl ExecutionStatusAppImpl {
+    /// Creates the pending refs of one manual trigger in one transaction, so that either every
+    /// server gets a cancellable id or none is enqueued.
+    async fn create_execution_refs(&self, refs: &[ExecutionRef]) -> Result<Vec<ExecutionRefId>> {
+        let repository = self.execution_ref_repository();
+        let mut tx = repository
+            .db_pool()
+            .begin()
+            .await
+            .map_err(UiEventHandlerError::DBError)?;
+        let mut ids = Vec::with_capacity(refs.len());
+        for execution_ref in refs {
+            ids.push(repository.create(&mut *tx, execution_ref).await?);
+        }
+        tx.commit().await.map_err(UiEventHandlerError::DBError)?;
+        Ok(ids)
+    }
+
+    /// What a manual trigger reports for one server once its enqueue returned.
+    async fn outcome_after_enqueue(
+        &self,
+        id: ExecutionRefId,
+        enqueued: Result<Option<JobId>>,
+    ) -> TriggerOutcome {
+        let status = match enqueued {
+            // Streaming runner: job_id was recorded; resolve the live status (PENDING/RUNNING).
+            // A failed read must not fail the whole trigger: the job runs, and the other servers'
+            // refs would be lost to the caller.
+            Ok(Some(_job_id)) => match self.find_runtime_status(&id).await {
+                Ok(Some(status)) => status,
+                Ok(None) => self.running_status_without_job_id(&id, None),
+                Err(e) => {
+                    tracing::warn!("manual trigger: failed to read the status of {id:?}: {e:#}");
+                    self.running_status_without_job_id(&id, None)
+                }
+            },
+            // Direct fallback: job_id not yet assigned (it arrives only when the blocking
+            // execution resolves). The job is running and the conductor is awaiting its result,
+            // so report RUNNING; it is not cancellable until the job_id is recorded.
+            Ok(None) => self.running_status_without_job_id(
+                &id,
+                Some("job_id pending; not cancellable until assigned".to_string()),
+            ),
+            // Enqueue failed before a job_id was assigned; spawn_and_record already recorded the
+            // enqueue_error. Report it as ENQUEUE_FAILED rather than failing the RPC.
+            Err(_e) => ExecutionRuntimeStatus {
+                execution_ref: self.find_execution_ref(&id).await.ok().flatten(),
+                resolved_status: ResolvedExecutionStatus::EnqueueFailed as i32,
+                status_source: ExecutionStatusSource::ExecutionRef as i32,
+                observed_at: Self::now(),
+                detail: Some("enqueue failed before job_id was assigned".to_string()),
+            },
+        };
+        TriggerOutcome {
+            execution_ref_id: Some(id),
+            status,
         }
     }
 }

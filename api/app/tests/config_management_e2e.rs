@@ -1,11 +1,11 @@
 //! TOML import, export and clear-all against a real RDB, with the in-memory
 //! change notifications the running handlers listen to.
 //!
-//! The tests share one database, so each takes `LOCK` and starts from empty
+//! The tests share one database, so each runs through `run` and starts from empty
 //! tables. Run with `cargo test -p app --test config_management_e2e`
 //! (add `--features mysql` and `TEST_MYSQL_URL` for MySQL).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use app::app::config_management::{ConfigManagementApp, ConfigManagementAppImpl, ImportReport};
@@ -23,19 +23,16 @@ use infra::infra::slack_event_handler::rdb::SlackEventHandlerRepositoryImpl;
 use infra::infra::worker_result_handler::rdb::WorkerResultHandlerRepositoryImpl;
 use infra::infra::IdGeneratorWrapper;
 use infra_utils::infra::rdb::RdbPool;
-use infra_utils::infra::test::{setup_test_rdb_from, TEST_RUNTIME};
-use jobworkerp_handler::settings::WorkflowSettingFile;
+use jobworkerp_handler::settings::{ServerNames, WorkflowSettingFile};
 use memory_utils::cache::stretto::{new_memory_cache, MemoryCacheConfig};
 use proto::jobworkerp_conductor::data::{ChangeAction, JobworkerpServerData};
 use shared::config_events_proto::ConfigChangeEventWrapper;
 use shared::notification::service::{ConfigChangeEventReceiver, ConfigChangeNotificationService};
 
-#[cfg(not(feature = "mysql"))]
-const MIGRATIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../infra/sql/sqlite");
-#[cfg(feature = "mysql")]
-const MIGRATIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../infra/sql/mysql");
-
-static LOCK: Mutex<()> = Mutex::new(());
+#[path = "support/test_rdb.rs"]
+#[allow(dead_code)]
+mod test_rdb;
+use test_rdb::{run, setup_pool};
 
 /// Every kind of setting, with descriptions and a disabled entry of each.
 const FULL: &str = r#"
@@ -103,7 +100,7 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    let pool: &'static RdbPool = setup_test_rdb_from(MIGRATIONS).await;
+    let pool: &'static RdbPool = setup_pool().await;
     let repository = ConfigManagementRepositoryImpl::new(pool);
     let mut conn = pool.acquire().await.expect("connection");
     repository
@@ -153,11 +150,6 @@ async fn harness() -> Harness {
         slack_handlers,
         notification,
     }
-}
-
-fn run(test: impl std::future::Future<Output = ()>) {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    TEST_RUNTIME.block_on(test);
 }
 
 /// Events delivered so far, in order.
@@ -264,6 +256,154 @@ fn export_names_the_entries_it_leaves_out() {
         h.app.clear_all_configs().await.unwrap();
         let again = import(&h, &export.toml_content, false).await;
         assert!(again.errors.is_empty(), "{:?}", again.errors);
+    });
+}
+
+/// A scheduler running on two servers.
+const MULTI: &str = r#"
+[[jobworkerp]]
+name = "main"
+address = "http://jobworkerp.example:9000"
+
+[[jobworkerp]]
+name = "spare"
+address = "https://spare.example:9443"
+
+[[schedulers]]
+name = "everywhere"
+jobworkerp = ["spare", "main"]
+crontab = "0 0 3 * * *"
+worker_name = "report"
+"#;
+
+async fn server_id(
+    h: &Harness,
+    name: &str,
+) -> proto::jobworkerp_conductor::data::JobworkerpServerId {
+    h.servers
+        .find_jobworkerp_server_by_name(name, None)
+        .await
+        .unwrap()
+        .and_then(|server| server.id)
+        .unwrap()
+}
+
+fn exported_scheduler_servers(toml: &str) -> ServerNames {
+    WorkflowSettingFile::parse(toml)
+        .unwrap()
+        .schedulers
+        .unwrap()[0]
+        .jobworkerp
+        .clone()
+}
+
+async fn scheduler_server_rows() -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM cron_scheduler_server")
+        .fetch_one(setup_pool().await)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn scheduler_on_several_servers_imports_notifies_and_exports_as_an_array() {
+    run(async {
+        let h = harness().await;
+        let mut receiver = h.notification.subscribe().await.unwrap();
+        let report = import(&h, MULTI, true).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let expected = vec![server_id(&h, "spare").await, server_id(&h, "main").await];
+        let stored = h
+            .schedulers
+            .find_cron_scheduler_by_name("everywhere", None)
+            .await
+            .unwrap()
+            .and_then(|found| found.data)
+            .unwrap();
+        assert_eq!(stored.jobworkerp_server_ids, expected);
+        let notified = drain(&mut receiver)
+            .await
+            .into_iter()
+            .find_map(|e| e.as_cron_scheduler().and_then(|c| c.data.clone()))
+            .unwrap();
+        assert_eq!(notified.jobworkerp_server_ids, expected);
+        assert_eq!(notified.jobworkerp_server_id, Some(expected[0]));
+
+        let export = h.app.export_toml_config(false).await.unwrap();
+        assert!(export.left_out.is_empty(), "{:?}", export.left_out);
+        assert_eq!(
+            exported_scheduler_servers(&export.toml_content),
+            ServerNames::Many(vec!["spare".to_string(), "main".to_string()])
+        );
+
+        h.app.clear_all_configs().await.unwrap();
+        assert_eq!(scheduler_server_rows().await, 0);
+    });
+}
+
+#[test]
+fn only_schedulers_may_name_several_servers() {
+    run(async {
+        let h = harness().await;
+        let listener = r#"
+[[jobworkerp]]
+name = "main"
+address = "http://jobworkerp.example:9000"
+
+[[jobworkerp]]
+name = "spare"
+address = "https://spare.example:9443"
+
+[[listeners]]
+name = "fan-out"
+jobworkerp = ["main", "spare"]
+listen_jobworkerp = "main"
+listen_worker_name = "source"
+worker_name = "w"
+"#;
+        let report = import(&h, listener, true).await;
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("fan-out")
+                && report.errors[0].contains("one jobworkerp server"),
+            "{:?}",
+            report.errors
+        );
+
+        let empty = MULTI.replace(r#"["spare", "main"]"#, "[]");
+        let report = import(&h, &empty, true).await;
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].contains("must not be empty"),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(h.schedulers.count().await.unwrap(), 0);
+    });
+}
+
+#[test]
+fn export_omits_servers_that_no_longer_exist() {
+    run(async {
+        let h = harness().await;
+        import(&h, MULTI, true).await;
+        let spare = server_id(&h, "spare").await;
+        h.servers.delete_jobworkerp_server(&spare).await.unwrap();
+
+        let export = h.app.export_toml_config(false).await.unwrap();
+
+        assert_eq!(export.left_out.len(), 1, "{:?}", export.left_out);
+        let entry = &export.left_out[0];
+        assert!(
+            entry.contains("everywhere")
+                && entry.contains(&spare.value.to_string())
+                && entry.contains("omitted"),
+            "{entry}"
+        );
+        assert_eq!(
+            exported_scheduler_servers(&export.toml_content),
+            ServerNames::from("main")
+        );
     });
 }
 
@@ -387,6 +527,48 @@ worker_name = "w"
 
         let malformed = h.app.import_toml_config("[[x", false, false).await.unwrap();
         assert_eq!(malformed.errors.len(), 1);
+    });
+}
+
+#[test]
+fn import_rejects_invalid_crontab_even_when_validating_only() {
+    run(async {
+        let h = harness().await;
+        let broken = r#"
+[[jobworkerp]]
+name = "main"
+address = "http://jobworkerp.example:9000"
+
+[[schedulers]]
+name = "bad-cron"
+jobworkerp = "main"
+crontab = "99 * * * * *"
+worker_name = "w"
+
+[[schedulers]]
+name = "five-fields"
+jobworkerp = "main"
+crontab = "0 */5 * * *"
+worker_name = "w"
+"#;
+        for validate_only in [true, false] {
+            let report = h
+                .app
+                .import_toml_config(broken, validate_only, false)
+                .await
+                .unwrap();
+            assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+            for name in ["bad-cron", "five-fields"] {
+                let label = format!("Scheduler '{name}'");
+                assert!(
+                    report.errors.iter().any(|e| e.contains(&label)),
+                    "{label} missing from {:?}",
+                    report.errors
+                );
+            }
+            assert_eq!(counts(&report), [0, 0, 0, 0]);
+            assert_eq!(h.servers.count().await.unwrap(), 0);
+        }
     });
 }
 
@@ -539,7 +721,7 @@ fn import_waits_for_another_writer() {
     run(async {
         let h = harness().await;
         import(&h, FULL, true).await;
-        let pool = setup_test_rdb_from(MIGRATIONS).await;
+        let pool = setup_pool().await;
         let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         sqlx::query("UPDATE jobworkerp_server SET description = 'busy' WHERE name = 'main'")
             .execute(&mut *writer)

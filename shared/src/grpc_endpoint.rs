@@ -8,6 +8,32 @@ pub struct GrpcEndpoint {
     pub tls: bool,
 }
 
+/// The URL a stored jobworkerp server is reached at.
+pub fn server_endpoint(data: &proto::jobworkerp_conductor::data::JobworkerpServerData) -> String {
+    let protocol = if data.ssl_enabled { "https" } else { "http" };
+    format!("{}://{}:{}", protocol, data.host, data.port)
+}
+
+/// Why a server of a scheduler cannot run anything now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unrunnable {
+    Deleted,
+    Disabled,
+}
+
+/// The endpoint a scheduler's server runs at, or why it is left out (`data` is `None` for a
+/// deleted server). Firings and manual triggers both decide with this, so they skip the same
+/// servers.
+pub fn runnable_endpoint(
+    data: Option<&proto::jobworkerp_conductor::data::JobworkerpServerData>,
+) -> Result<String, Unrunnable> {
+    match data {
+        None => Err(Unrunnable::Deleted),
+        Some(data) if !data.enabled => Err(Unrunnable::Disabled),
+        Some(data) => Ok(server_endpoint(data)),
+    }
+}
+
 /// Parses a gRPC endpoint URL; the port defaults to 80 / 443 and any path is ignored.
 pub fn parse_grpc_endpoint(url: &str) -> Result<GrpcEndpoint> {
     let parsed = url::Url::parse(url).context("Invalid gRPC endpoint URL")?;

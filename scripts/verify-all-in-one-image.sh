@@ -23,6 +23,9 @@ jobworkerp_version=${3-}
 readonly STOP_GRACE_SEC=60
 readonly STOP_LIMIT_SEC=45
 readonly HEALTHY_TIMEOUT_SEC=120
+# Bootstrap waits up to ALL_IN_ONE_STARTUP_TIMEOUT_SEC (60 s) for the servers,
+# which are already up by then; this leaves room for slow runners.
+readonly LOG_TIMEOUT_SEC=90
 readonly JOBWORKERP_PORT_HEX=2328 # 9000
 readonly JOBWORKERP_LABEL=io.jobworkerp.all-in-one.jobworkerp-version
 readonly TINI_LABEL=io.jobworkerp.all-in-one.tini-version
@@ -31,6 +34,14 @@ readonly PROTOC_LABEL=io.jobworkerp.all-in-one.protoc-version
 die() {
   printf 'ERROR: %s\n' "$*" >&2
   exit 1
+}
+
+# die_with_logs <container> <what happened> [logs]: dies with the end of the
+# container's logs, read now unless already given.
+die_with_logs() {
+  local logs
+  if (($# > 2)); then logs=$3; else logs=$(docker logs "$1" 2>&1); fi
+  die "$1 $2:"$'\n'"$(tail -n 30 <<<"${logs}")"
 }
 
 usage_error() {
@@ -99,18 +110,31 @@ start() {
     case "${status}" in
       running/healthy) return 0 ;;
       running/*) ;;
-      *) die "${container} stopped before becoming healthy (${status}):"$'\n'"$(docker logs "${container}" 2>&1 | tail -n 30)" ;;
+      *) die_with_logs "${container}" "stopped before becoming healthy (${status})" ;;
     esac
     ((SECONDS < deadline)) \
-      || die "${container} not healthy within ${HEALTHY_TIMEOUT_SEC}s:"$'\n'"$(docker logs "${container}" 2>&1 | tail -n 30)"
+      || die_with_logs "${container}" "not healthy within ${HEALTHY_TIMEOUT_SEC}s"
     sleep 1
   done
 }
 
-# expect_log <container> <text>
+# expect_log <container> <text>: waits for the text, because the healthcheck
+# passes once both servers listen, while bootstrap may still be running. The
+# logs are read whole before grep: with pipefail, grep -q closing the pipe
+# early could fail the check through docker's SIGPIPE. The state is read
+# first, so once it says stopped, the logs are already complete.
 expect_log() {
-  docker logs "$1" 2>&1 | grep -Fq -- "$2" \
-    || die "$1 did not log '$2':"$'\n'"$(docker logs "$1" 2>&1 | tail -n 30)"
+  local container=$1 text=$2 deadline=$((SECONDS + LOG_TIMEOUT_SEC)) running logs
+  while :; do
+    running=$(docker inspect -f '{{ .State.Running }}' "${container}")
+    logs=$(docker logs "${container}" 2>&1)
+    grep -Fq -- "${text}" <<<"${logs}" && return 0
+    [[ "${running}" == true ]] \
+      || die_with_logs "${container}" "stopped without logging '${text}'" "${logs}"
+    ((SECONDS < deadline)) \
+      || die_with_logs "${container}" "did not log '${text}' within ${LOG_TIMEOUT_SEC}s" "${logs}"
+    sleep 1
+  done
 }
 
 # check_loopback_only <container>: every listener on the jobworkerp port is on
@@ -136,7 +160,7 @@ stop() {
   took=$((SECONDS - started))
   exit_code=$(docker inspect -f '{{ .State.ExitCode }}' "$1")
   [[ "${exit_code}" == 0 ]] \
-    || die "$1 exited with ${exit_code} on docker stop:"$'\n'"$(docker logs "$1" 2>&1 | tail -n 30)"
+    || die_with_logs "$1" "exited with ${exit_code} on docker stop"
   ((took < STOP_LIMIT_SEC)) || die "$1 took ${took}s to stop (limit ${STOP_LIMIT_SEC}s)"
   echo "$1 stopped in ${took}s"
 }

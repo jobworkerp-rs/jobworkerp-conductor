@@ -1,6 +1,8 @@
 pub mod items;
 
-use crate::app::cron_scheduler::{CronSchedulerApp, CronSchedulerAppImpl};
+use crate::app::cron_scheduler::{
+    insert_cron_scheduler, prepare_cron_scheduler, CronSchedulerAppImpl,
+};
 use crate::app::jobworkerp_server::JobworkerpServerAppImpl;
 use crate::app::slack_event_handler::{SlackEventHandlerApp, SlackEventHandlerAppImpl};
 use crate::app::worker_result_handler::{WorkerResultHandlerApp, WorkerResultHandlerAppImpl};
@@ -9,10 +11,9 @@ use async_trait::async_trait;
 use command_utils::util::datetime::now_seconds;
 use infra::error::UiEventHandlerError;
 use infra::infra::config_management::rdb::{
-    ConfigIds, ConfigManagementRepository, ConfigManagementRepositoryImpl, Connection,
-    StoredConfigs,
+    ConfigIds, ConfigManagementRepository, ConfigManagementRepositoryImpl, StoredConfigs,
 };
-use infra::infra::cron_scheduler::rdb::{CronSchedulerRepository, UseCronSchedulerRepository};
+use infra::infra::cron_scheduler::rdb::UseCronSchedulerRepository;
 use infra::infra::jobworkerp_server::rdb::{
     JobworkerpServerRepository, JobworkerpServerRepositoryImpl, UseJobworkerpServerRepository,
 };
@@ -22,6 +23,7 @@ use infra::infra::slack_event_handler::rdb::{
 use infra::infra::worker_result_handler::rdb::{
     UseWorkerResultHandlerRepository, WorkerResultHandlerRepository,
 };
+use infra::infra::Connection;
 use items::{
     listener_data, listener_item, scheduler_data, scheduler_item, server_data, server_item,
     slack_data, slack_item,
@@ -50,8 +52,9 @@ pub struct ImportReport {
 }
 
 /// An exported settings file. `left_out` names each entry that could not be
-/// written to it (one running on a server that no longer exists), so a
-/// backup that is not complete says so.
+/// written to it (one running on a server that no longer exists) and each
+/// scheduler written without some of its servers (those that no longer
+/// exist), so a backup that is not complete says so.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TomlExport {
     pub toml_content: String,
@@ -178,20 +181,19 @@ impl ConfigManagementAppImpl {
 
         for item in file.schedulers.iter().flatten() {
             let label = format!("Scheduler '{}'", item.name);
-            let mut data = entry!(
+            // Names become ids before the checks, which need the normalized server list.
+            let servers = entry!(
                 label,
-                scheduler_data(item, JobworkerpServerId::default(), now).and_then(|data| {
-                    CronSchedulerAppImpl::validate_execution_target(&data).map(|_| data)
-                })
+                resolver.resolve_all(conn, &item.jobworkerp.names()).await?
             );
-            data.jobworkerp_server_id = Some(entry!(
+            let data = entry!(
                 label,
-                resolver.resolve(conn, &item.jobworkerp).await?
-            ));
+                scheduler_data(item, servers, now).and_then(|data| prepare_cron_scheduler(&data))
+            );
             let repository = self.schedulers.cron_scheduler_repository();
             let id = entry!(
                 label,
-                name_clash(repository.create(&mut *conn, &data).await)?
+                name_clash(insert_cron_scheduler(repository, conn, &data).await)?
             );
             report.schedulers += 1;
             created.schedulers.push((id, data));
@@ -208,10 +210,9 @@ impl ConfigManagementAppImpl {
             let listen_name = item.listen_jobworkerp.as_deref().unwrap_or_default();
             data.listen_jobworkerp_server_id =
                 Some(entry!(label, resolver.resolve(conn, listen_name).await?));
-            data.process_jobworkerp_server_id = Some(entry!(
-                label,
-                resolver.resolve(conn, &item.jobworkerp).await?
-            ));
+            let process_name = entry!(label, item.jobworkerp.single());
+            data.process_jobworkerp_server_id =
+                Some(entry!(label, resolver.resolve(conn, process_name).await?));
             let repository = self.listeners.worker_result_handler_repository();
             let id = entry!(
                 label,
@@ -393,6 +394,22 @@ impl ServerResolver<'_> {
         }
         Ok(Err(anyhow!("jobworkerp server '{name}' is not defined")))
     }
+
+    /// `resolve` for each of `names`, in order; the first name that leads nowhere is the error.
+    async fn resolve_all(
+        &mut self,
+        conn: &mut Connection,
+        names: &[&str],
+    ) -> Result<Result<Vec<JobworkerpServerId>>> {
+        let mut ids = Vec::with_capacity(names.len());
+        for name in names {
+            match self.resolve(conn, name).await? {
+                Ok(id) => ids.push(id),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(ids))
+    }
 }
 
 /// The stored settings as a settings file, and the entries left out of it;
@@ -412,7 +429,7 @@ fn settings_file(stored: StoredConfigs, enabled_only: bool) -> (WorkflowSettingF
         enabled_only: bool,
         left_out: &mut Vec<String>,
         enabled: impl Fn(&D) -> bool,
-        to_item: impl Fn(&D) -> Result<I>,
+        mut to_item: impl FnMut(&D) -> Result<I>,
     ) -> Vec<I> {
         entries
             .iter()
@@ -428,13 +445,28 @@ fn settings_file(stored: StoredConfigs, enabled_only: bool) -> (WorkflowSettingF
             })
             .collect()
     }
+    let mut omitted = Vec::new();
     let schedulers = kept(
         &stored.schedulers,
         enabled_only,
         &mut left_out,
         |d| d.enabled,
-        |d| scheduler_item(d, &name_of).with_context(|| format!("scheduler '{}'", d.name)),
+        |d| {
+            let exported =
+                scheduler_item(d, &name_of).with_context(|| format!("scheduler '{}'", d.name))?;
+            omitted.extend(exported.omitted.iter().map(|id| {
+                format!(
+                    "scheduler '{}': jobworkerp server {} does not exist (omitted)",
+                    d.name, id.value
+                )
+            }));
+            Ok(exported.item)
+        },
     );
+    for entry in &omitted {
+        tracing::warn!("Exported partly: {entry}");
+    }
+    left_out.extend(omitted);
     let listeners = kept(
         &stored.listeners,
         enabled_only,
@@ -453,9 +485,12 @@ fn settings_file(stored: StoredConfigs, enabled_only: bool) -> (WorkflowSettingF
     let referenced: BTreeSet<&str> = schedulers
         .iter()
         .chain(&listeners)
-        .flat_map(|i| [Some(i.jobworkerp.as_str()), i.listen_jobworkerp.as_deref()])
-        .chain(slack_handlers.iter().map(|i| Some(i.jobworkerp.as_str())))
-        .flatten()
+        .flat_map(|i| {
+            let mut names = i.jobworkerp.names();
+            names.extend(i.listen_jobworkerp.as_deref());
+            names
+        })
+        .chain(slack_handlers.iter().map(|i| i.jobworkerp.as_str()))
         .collect();
     let servers = stored
         .servers

@@ -1,3 +1,4 @@
+use crate::app::cache_invalidation::clear_cached_lookups;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use infra::error::UiEventHandlerError;
@@ -392,6 +393,21 @@ impl SlackEventHandlerApp for SlackEventHandlerAppImpl {
     ) -> Result<bool> {
         Self::validate_handler_data(data)?;
 
+        // An update may rename the handler, so lookups cached under the
+        // previous name go stale as well.
+        let previous_name = match self.slack_event_handler_repository().find(id).await {
+            Ok(found) => found.and_then(|found| found.data).map(|data| data.name),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to read slack_event_handler {} before updating; a lookup cached \
+                     under its previous name may stay stale until it expires: {:?}",
+                    id.value,
+                    e
+                );
+                None
+            }
+        };
+
         // Transaction
         let db = self.slack_event_handler_repository().db_pool();
         let mut tx = db.begin().await.map_err(UiEventHandlerError::DBError)?;
@@ -415,10 +431,9 @@ impl SlackEventHandlerApp for SlackEventHandlerAppImpl {
         tx.commit().await.map_err(UiEventHandlerError::DBError)?;
 
         // Invalidate cache
-        let id_key = Arc::new(Self::find_cache_key(&id.value));
-        let name_key = Arc::new(Self::find_by_name_cache_key(&data.name));
-        self.memory_cache.remove(&id_key).await;
-        self.memory_cache.remove(&name_key).await;
+        let mut names = vec![data.name.as_str()];
+        names.extend(previous_name.as_deref());
+        self.clear_cached(id, &names).await;
 
         // Notification
         let event = shared::config_events_proto::ConfigChangeEventWrapper::create_slack_event_handler_updated(
@@ -460,10 +475,7 @@ impl SlackEventHandlerApp for SlackEventHandlerAppImpl {
         tx.commit().await.map_err(UiEventHandlerError::DBError)?;
 
         // Invalidate cache
-        let id_key = Arc::new(Self::find_cache_key(&id.value));
-        let name_key = Arc::new(Self::find_by_name_cache_key(&name));
-        self.memory_cache.remove(&id_key).await;
-        self.memory_cache.remove(&name_key).await;
+        self.clear_cached(id, &[name.as_str()]).await;
 
         // Notification
         let event = shared::config_events_proto::ConfigChangeEventWrapper::create_slack_event_handler_deleted(
@@ -474,6 +486,19 @@ impl SlackEventHandlerApp for SlackEventHandlerAppImpl {
         self.notification_service().notify(event).await?;
 
         Ok(true)
+    }
+}
+
+impl SlackEventHandlerAppImpl {
+    /// Drops the cached lookups by id and by each of `names`.
+    async fn clear_cached(&self, id: &SlackEventHandlerId, names: &[&str]) {
+        clear_cached_lookups::<_, SlackEventHandler>(
+            self,
+            Self::find_cache_key(&id.value),
+            names,
+            Self::find_by_name_cache_key,
+        )
+        .await;
     }
 }
 

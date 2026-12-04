@@ -15,6 +15,7 @@ proto = { path = "../proto" }
 infra = { path = "../api/infra" }
 app = { path = "../api/app" }
 grpc-admin = { path = "../api/grpc-admin" }
+mcp-server = { path = "../api/mcp-server" }
 shared = { path = "../shared" }
 infra-utils = { path = "../modules/infra-utils" }
 memory-utils = { path = "../modules/memory-utils" }
@@ -56,6 +57,12 @@ uuid = { workspace = true }
 
 
 [dev-dependencies]
+# Plain HTTP only: the tests talk to a local server.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rmcp = { workspace = true, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+] }
 tempfile = "3"
 
 #[build-dependencies]

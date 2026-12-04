@@ -9,9 +9,11 @@ use crate::service::config_management::ConfigManagementGrpcImpl;
 use crate::service::cron_scheduler::CronSchedulerGrpcImpl;
 use crate::service::execution_status::ExecutionStatusGrpcImpl;
 use crate::service::jobworkerp_server::JobworkerpServerGrpcImpl;
+use crate::service::node_registration::NodeRegistrationGrpcImpl;
 use crate::service::slack_event_handler::SlackEventHandlerGrpcImpl;
 use crate::service::worker_result_handler::WorkerResultHandlerGrpcImpl;
 use anyhow::Result;
+use app::app::node_registration::NodeRegistrationSettings;
 use app::module::AppModule;
 use grpc_utils::enable_grpc_web;
 use std::future::Future;
@@ -48,8 +50,9 @@ where
         .build_v1()
         .unwrap();
 
+    let node_registration = NodeRegistrationSettings::from_env()?;
     let repository_module = infra::infra::module::RepositoryModule::new_by_env().await;
-    let app_module = AppModule::new_by_env(repository_module).await;
+    let app_module = AppModule::new_by_env(repository_module, node_registration).await;
     // TODO implement grpc server
     let worker_result_handler =
         WorkerResultHandlerGrpcImpl::new(app_module.worker_result_handler_app);
@@ -58,6 +61,7 @@ where
     let slack_event_handler = SlackEventHandlerGrpcImpl::new(app_module.slack_event_handler_app);
     let config_management = ConfigManagementGrpcImpl::new(app_module.config_management_app);
     let execution_status = ExecutionStatusGrpcImpl::new(app_module.execution_status_app);
+    let node_registration = NodeRegistrationGrpcImpl::server(app_module.node_registration_app);
     if use_web {
         Server::builder()
             .accept_http1(true) // for gRPC-web
@@ -82,6 +86,8 @@ where
                 execution_status,
             )))
             .add_service(reflection)
+            // Nodes call it over plain gRPC, never from a browser.
+            .add_optional_service(node_registration)
             .serve_with_shutdown(addr, async {
                 shutdown.await;
             })
@@ -97,6 +103,7 @@ where
             .add_service(SlackEventHandlerServiceServer::new(slack_event_handler))
             .add_service(ConfigManagementServiceServer::new(config_management))
             .add_service(ExecutionStatusServiceServer::new(execution_status))
+            .add_optional_service(node_registration)
             .serve_with_shutdown(addr, async {
                 shutdown.await;
             })
@@ -157,6 +164,8 @@ where
         SlackEventHandlerGrpcImpl::new(app_module.slack_event_handler_app.clone());
     let config_management = ConfigManagementGrpcImpl::new(app_module.config_management_app.clone());
     let execution_status = ExecutionStatusGrpcImpl::new(app_module.execution_status_app.clone());
+    let node_registration =
+        NodeRegistrationGrpcImpl::server(app_module.node_registration_app.clone());
 
     tracing::info!("📡 同一NotificationServiceを使用することを確認済み");
 
@@ -184,6 +193,8 @@ where
                 execution_status,
             )))
             .add_service(reflection)
+            // Nodes call it over plain gRPC, never from a browser.
+            .add_optional_service(node_registration)
             .serve_with_shutdown(addr, async {
                 shutdown.await;
             })
@@ -199,6 +210,7 @@ where
             .add_service(SlackEventHandlerServiceServer::new(slack_event_handler))
             .add_service(ConfigManagementServiceServer::new(config_management))
             .add_service(ExecutionStatusServiceServer::new(execution_status))
+            .add_optional_service(node_registration)
             .serve_with_shutdown(addr, async {
                 shutdown.await;
             })

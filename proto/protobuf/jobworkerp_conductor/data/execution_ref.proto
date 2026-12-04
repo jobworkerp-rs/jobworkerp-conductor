@@ -10,6 +10,9 @@ enum ExecutionSourceType {
   EXECUTION_SOURCE_TYPE_CRON_SCHEDULER = 1;
   EXECUTION_SOURCE_TYPE_SLACK_EVENT_HANDLER = 2;
   EXECUTION_SOURCE_TYPE_WORKER_RESULT_HANDLER = 3;
+  // An operation an agent requested on a jobworkerp server. `source_id` is the
+  // id of that server and `source_name` the function that was executed.
+  EXECUTION_SOURCE_TYPE_AGENT_OPERATION = 4;
 }
 
 // Runtime status resolved from jobworkerp at read time.

@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS `cron_scheduler` (
     INDEX `idx_cron_scheduler_server_enabled` (`jobworkerp_server_id`, `enabled`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- The jobworkerp servers each cron scheduler runs on (the only place the
+-- targets are read from; cron_scheduler.jobworkerp_server_id holds the first).
+CREATE TABLE IF NOT EXISTS `cron_scheduler_server` (
+    `cron_scheduler_id` BIGINT NOT NULL,
+    `jobworkerp_server_id` BIGINT NOT NULL,
+    `position` INT NOT NULL,
+    PRIMARY KEY (`cron_scheduler_id`, `jobworkerp_server_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS `slack_event_handler` (
     -- Basic information
     `id` BIGINT NOT NULL PRIMARY KEY,
@@ -128,4 +137,22 @@ CREATE TABLE IF NOT EXISTS `execution_ref` (
     INDEX `idx_execution_ref_source` (`source_type`, `source_id`, `triggered_at`),
     INDEX `idx_execution_ref_job` (`jobworkerp_server_id`, `job_id`),
     INDEX `idx_execution_ref_triggered_at` (`triggered_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- jobworkerp servers that registered themselves, and the processes (registrars)
+-- keeping them registered.
+CREATE TABLE IF NOT EXISTS `jobworkerp_node` (
+    `jobworkerp_server_id` BIGINT NOT NULL PRIMARY KEY,
+    `kind` INT NOT NULL,
+    `version` TEXT NOT NULL,
+    `created_at` BIGINT NOT NULL,
+    `updated_at` BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `jobworkerp_node_registrar` (
+    `jobworkerp_server_id` BIGINT NOT NULL,
+    `registrar_id` VARCHAR(255) NOT NULL,
+    `registered_at` BIGINT NOT NULL,
+    `last_heartbeat_at` BIGINT NOT NULL,
+    PRIMARY KEY (`jobworkerp_server_id`, `registrar_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

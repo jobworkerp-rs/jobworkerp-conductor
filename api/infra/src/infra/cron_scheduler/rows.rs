@@ -1,6 +1,6 @@
 use proto::jobworkerp_conductor::data::{
     cron_scheduler_data::ExecutionTarget, CronScheduler, CronSchedulerData, CronSchedulerId,
-    WorkerExecution, WorkflowExecution,
+    JobworkerpServerId, WorkerExecution, WorkflowExecution,
 };
 
 pub(crate) fn job_timeout_sec_from_db(
@@ -10,11 +10,12 @@ pub(crate) fn job_timeout_sec_from_db(
 }
 
 // db row definitions
+// The `jobworkerp_server_id` column is left out on purpose: the servers come from
+// `cron_scheduler_server` only, and leaving the field out keeps the column from being read.
 #[derive(sqlx::FromRow)]
 pub struct CronSchedulerRow {
     pub id: i64,
     pub name: String,
-    pub jobworkerp_server_id: i64,
     pub workflow_url: String,
     pub channel: Option<String>,
     pub crontab: String,
@@ -29,7 +30,8 @@ pub struct CronSchedulerRow {
 }
 
 impl CronSchedulerRow {
-    pub fn to_proto(&self) -> anyhow::Result<CronScheduler> {
+    /// `servers` are the scheduler's servers in their stored order.
+    pub fn to_proto(&self, servers: Vec<JobworkerpServerId>) -> anyhow::Result<CronScheduler> {
         let job_timeout_sec = job_timeout_sec_from_db(self.job_timeout_sec).map_err(|_| {
             anyhow::anyhow!("invalid cron job_timeout_sec: {:?}", self.job_timeout_sec)
         })?;
@@ -52,9 +54,9 @@ impl CronSchedulerRow {
             id: Some(CronSchedulerId { value: self.id }),
             data: Some(CronSchedulerData {
                 name: self.name.clone(),
-                jobworkerp_server_id: Some(proto::jobworkerp_conductor::data::JobworkerpServerId {
-                    value: self.jobworkerp_server_id,
-                }),
+                // Backward compat: old clients read the first server from field 2.
+                jobworkerp_server_id: servers.first().copied(),
+                jobworkerp_server_ids: servers,
                 // Backward compat: populate deprecated fields 3/4 for old clients.
                 // On write, only execution_target is authoritative.
                 workflow_url: self.workflow_url.clone(),
@@ -80,7 +82,6 @@ mod tests {
         CronSchedulerRow {
             id: 1,
             name: "test".to_string(),
-            jobworkerp_server_id: 1,
             workflow_url: String::new(),
             channel: None,
             crontab: String::new(),
@@ -97,7 +98,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_persisted_timeout_values() {
-        assert!(row(Some(-1)).to_proto().is_err());
-        assert!(row(Some(i64::from(u32::MAX) + 1)).to_proto().is_err());
+        assert!(row(Some(-1)).to_proto(vec![]).is_err());
+        assert!(row(Some(i64::from(u32::MAX) + 1)).to_proto(vec![]).is_err());
     }
 }

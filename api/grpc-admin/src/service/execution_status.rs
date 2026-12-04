@@ -4,6 +4,7 @@ use crate::proto::jobworkerp_conductor::service::{
     DeleteExecutionRefsBySourceRequest, ExecutionRuntimeStatusRequest, ExecutionSourceRequest,
     FindExecutionListRequest, OptionalExecutionRefResponse, OptionalExecutionRuntimeStatusResponse,
     ReExecuteResponse, SuccessResponse, TriggerExecutionRequest, TriggerExecutionResponse,
+    TriggerExecutionResult,
 };
 use crate::service::error_handle::handle_error;
 use app::app::execution_status::{DeleteResult, ExecutionStatusApp, ExecutionStatusAppImpl};
@@ -242,18 +243,33 @@ impl<T: ExecutionStatusGrpc + Tracing + Send + Debug + Sync + 'static> Execution
         let req = request.get_ref();
         let source_type = ExecutionSourceType::try_from(req.source_type)
             .unwrap_or(ExecutionSourceType::Unspecified);
-        // handle_error maps the resolver's Unimplemented / NotFound to the matching gRPC status.
-        match self
+        // handle_error maps the resolver's Unimplemented / NotFound / InvalidArgument /
+        // FailedPrecondition to the matching gRPC status.
+        let results = self
             .app()
-            .trigger_execution(source_type, req.source_id, req.args_json.clone())
+            .trigger_execution(
+                source_type,
+                req.source_id,
+                req.args_json.clone(),
+                req.jobworkerp_server_id,
+            )
             .await
-        {
-            Ok(outcome) => Ok(Response::new(TriggerExecutionResponse {
-                execution_ref_id: outcome.execution_ref_id,
-                status: Some(outcome.status),
-            })),
-            Err(e) => Err(handle_error(&e)),
-        }
+            .map_err(|e| handle_error(&e))?;
+        let results: Vec<TriggerExecutionResult> = results
+            .into_iter()
+            .map(|result| TriggerExecutionResult {
+                jobworkerp_server_id: Some(result.jobworkerp_server_id),
+                execution_ref_id: result.outcome.execution_ref_id,
+                status: Some(result.outcome.status),
+            })
+            .collect();
+        // Fields 1 and 2 repeat the first result for clients that read one execution.
+        let first = results.first().cloned().unwrap_or_default();
+        Ok(Response::new(TriggerExecutionResponse {
+            execution_ref_id: first.execution_ref_id,
+            status: first.status,
+            results,
+        }))
     }
 
     #[tracing::instrument]

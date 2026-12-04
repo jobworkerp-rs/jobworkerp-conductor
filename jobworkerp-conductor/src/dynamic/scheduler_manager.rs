@@ -5,7 +5,7 @@ use proto::jobworkerp_conductor::data::{
     CronScheduler, ExecutionRef, ExecutionSourceType, JobworkerpServerId,
 };
 use shared::config_events_proto::ConfigChangeEventWrapper;
-use shared::SharedLocalConfigStore;
+use shared::{LocalConfigStore, SharedLocalConfigStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio_cron_scheduler::{Job, JobScheduler};
@@ -41,6 +41,166 @@ fn resolve_cron_timezone() -> Tz {
             }
         },
         None => Tz::UTC,
+    }
+}
+
+use shared::grpc_endpoint::Unrunnable as SkipReason;
+
+/// Where one firing runs, read from the store at that moment so that changes to the servers
+/// (address, enabled) apply from the next firing without reloading the scheduler.
+#[derive(Debug, PartialEq)]
+struct FiringTargets {
+    /// Servers to enqueue on with their endpoints, in the scheduler's order.
+    run: Vec<(JobworkerpServerId, String)>,
+    skipped: Vec<(JobworkerpServerId, SkipReason)>,
+}
+
+fn firing_targets(store: &LocalConfigStore, servers: &[JobworkerpServerId]) -> FiringTargets {
+    let mut targets = FiringTargets {
+        run: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for id in servers {
+        let data = store
+            .get_jobworkerp_server(id)
+            .and_then(|s| s.data.as_ref());
+        match shared::grpc_endpoint::runnable_endpoint(data) {
+            Ok(endpoint) => targets.run.push((*id, endpoint)),
+            Err(reason) => targets.skipped.push((*id, reason)),
+        }
+    }
+    targets
+}
+
+/// The servers the previous firing left out, so that a scheduler firing every second warns once
+/// when they change instead of at every firing.
+#[derive(Default)]
+struct SkipLog(Mutex<Vec<(JobworkerpServerId, SkipReason)>>);
+
+impl SkipLog {
+    fn changed(&self, skipped: &[(JobworkerpServerId, SkipReason)]) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_slice() == skipped {
+            return false;
+        }
+        *last = skipped.to_vec();
+        true
+    }
+}
+
+/// What every firing of one scheduler needs.
+struct Firing {
+    scheduler_id: i64,
+    name: String,
+    servers: Vec<JobworkerpServerId>,
+    target: Option<shared::ResolvedTarget>,
+    args: Option<String>,
+    job_timeout_sec: Option<u32>,
+    store: SharedLocalConfigStore,
+    recorder: shared::SharedExecutionRefRecorder,
+    skip_log: SkipLog,
+}
+
+impl Firing {
+    async fn run(&self) {
+        // One enqueue time for every server, so the records of one firing can be grouped.
+        let triggered_at = chrono::Utc::now().timestamp();
+        let targets = match self.store.read() {
+            Ok(store) => firing_targets(&store, &self.servers),
+            Err(_) => {
+                tracing::error!(
+                    "CronScheduler '{}': the config store lock is poisoned; skipping this firing",
+                    self.name
+                );
+                return;
+            }
+        };
+        self.log_skipped(&targets);
+        if targets.run.is_empty() {
+            return;
+        }
+        // Servers run independently: one failing or hanging does not hold the others back.
+        futures::future::join_all(
+            targets
+                .run
+                .into_iter()
+                .map(|(server, endpoint)| self.run_on(server, endpoint, triggered_at)),
+        )
+        .await;
+    }
+
+    fn log_skipped(&self, targets: &FiringTargets) {
+        let changed = self.skip_log.changed(&targets.skipped);
+        if targets.skipped.is_empty() {
+            if changed {
+                tracing::info!("CronScheduler '{}': every server runs again", self.name);
+            }
+            return;
+        }
+        let nothing_left = targets.run.is_empty();
+        if changed {
+            tracing::warn!(
+                skipped = ?targets.skipped,
+                nothing_left,
+                "CronScheduler '{}': leaving out deleted or disabled jobworkerp servers",
+                self.name
+            );
+        } else {
+            tracing::debug!(
+                skipped = ?targets.skipped,
+                nothing_left,
+                "CronScheduler '{}': leaving out deleted or disabled jobworkerp servers",
+                self.name
+            );
+        }
+    }
+
+    async fn run_on(&self, server: JobworkerpServerId, endpoint: String, triggered_at: i64) {
+        let enqueue = async {
+            let target = self
+                .target
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("No execution target specified"))?;
+            shared::enqueue_by_target(&shared::ExecutionPlan {
+                endpoint,
+                target,
+                args: self.args.clone(),
+                job_timeout_sec: self.job_timeout_sec,
+            })
+            .await
+        };
+        let pending = ExecutionRef {
+            source_type: ExecutionSourceType::CronScheduler as i32,
+            source_id: self.scheduler_id,
+            source_name: self.name.clone(),
+            jobworkerp_server_id: Some(server),
+            triggered_at,
+            created_at: triggered_at,
+            ..Default::default()
+        };
+        match shared::record_pending_then_update(&self.recorder, pending, enqueue).await {
+            Ok(outcome) if outcome.success => {
+                tracing::info!(
+                    "Successfully executed job: {} on server {}",
+                    self.name,
+                    server.value
+                );
+            }
+            Ok(outcome) => {
+                outcome.log_failure(&format!(
+                    "cron job '{}' on server {}",
+                    self.name, server.value
+                ));
+            }
+            Err(e) => {
+                tracing::error!(
+                    "Failed to enqueue job {} on server {}: {:#}",
+                    self.name,
+                    server.value,
+                    e
+                );
+            }
+        }
     }
 }
 
@@ -156,7 +316,10 @@ impl DynamicSchedulerManager {
         scheduler_id: &proto::jobworkerp_conductor::data::CronSchedulerId,
     ) -> Result<()> {
         let scheduler = {
-            let store = self.local_config_store.read().unwrap();
+            let store = self
+                .local_config_store
+                .read()
+                .map_err(|e| anyhow::anyhow!("Failed to read config store: {e}"))?;
             store
                 .get_cron_scheduler(scheduler_id)
                 .ok_or_else(|| {
@@ -165,10 +328,13 @@ impl DynamicSchedulerManager {
                 .clone()
         };
 
-        let data = scheduler
+        let mut data = scheduler
             .data
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("CronScheduler data is missing"))?;
+        // An older conductor sharing the notifications announces the deprecated single server
+        // only; without this its updates would leave the scheduler unscheduled.
+        shared::validation::normalize_cron_scheduler_servers(&mut data);
 
         // 🚀 安全性チェック: enabledがfalseの場合は追加しない
         if !data.enabled {
@@ -180,111 +346,38 @@ impl DynamicSchedulerManager {
         }
 
         let name = data.name.clone();
-        let jobworkerp_server_id = data
-            .jobworkerp_server_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("CronScheduler jobworkerp_server_id is missing"))?;
-        let cron_expr = data.crontab.clone();
-        let args = data.args.clone();
+        if data.jobworkerp_server_ids.is_empty() {
+            // Every stored scheduler has servers since the migration; one without is a broken
+            // setting, left out so that the other schedulers still load.
+            tracing::error!(
+                "CronScheduler id={} '{}' has no jobworkerp server; not scheduling it",
+                scheduler_id.value,
+                name
+            );
+            return Ok(());
+        }
+        let firing = Arc::new(Firing {
+            scheduler_id: scheduler_id.value,
+            name: name.clone(),
+            servers: data.jobworkerp_server_ids.clone(),
+            target: shared::ResolvedTarget::from_cron_target(
+                &data.execution_target,
+                &data.workflow_url,
+                data.channel.as_deref(),
+            ),
+            args: data.args.clone(),
+            job_timeout_sec: data.job_timeout_sec,
+            store: self.local_config_store.clone(),
+            recorder: self.execution_ref_recorder.clone(),
+            skip_log: SkipLog::default(),
+        });
 
-        // Find the jobworkerp server endpoint from local config store
-        let jobworkerp_endpoint = {
-            let store = self
-                .local_config_store
-                .read()
-                .map_err(|e| anyhow::anyhow!("Failed to read config store: {}", e))?;
-
-            let server = store
-                .get_jobworkerp_server(jobworkerp_server_id)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "JobworkerpServer with id {} not found",
-                        jobworkerp_server_id.value
-                    )
-                })?;
-
-            let server_data = server
-                .data
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("JobworkerpServer data is missing"))?;
-
-            let protocol = if server_data.ssl_enabled {
-                "https"
-            } else {
-                "http"
-            };
-            format!("{}://{}:{}", protocol, server_data.host, server_data.port)
-        };
-
-        let execution_target = data.execution_target.clone();
-        let workflow_url_fallback = data.workflow_url.clone();
-        let channel_fallback = data.channel.clone();
-        let job_timeout_sec = data.job_timeout_sec;
-        let recorder = self.execution_ref_recorder.clone();
-        let scheduler_id_value = scheduler_id.value;
-        let jobworkerp_server_id_value = jobworkerp_server_id.value;
-
-        let job_name = name.to_string();
         let tz = resolve_cron_timezone();
-        let job = Job::new_async_tz(cron_expr.as_str(), tz, move |_uuid, _l| {
-            let execution_target = execution_target.clone();
-            let workflow_url_fallback = workflow_url_fallback.clone();
-            let channel_fallback = channel_fallback.clone();
-            let jobworkerp_endpoint = jobworkerp_endpoint.clone();
-            let job_name = job_name.clone();
-            let args = args.clone();
-            let recorder = recorder.clone();
-
-            Box::pin(async move {
-                // Capture the enqueue time before the (streaming) enqueue so triggered_at reflects
-                // submission, not completion.
-                let triggered_at = chrono::Utc::now().timestamp();
-
-                // Normalize the cron execution_target (+ deprecated workflow_url fallback) into the
-                // shared ResolvedTarget, then enqueue via the shared streaming-first dispatch. The
-                // job_id is returned immediately (when the runner supports streaming) so the running
-                // cron job is trackable / cancellable while it executes.
-                let resolved_target = shared::ResolvedTarget::from_cron_target(
-                    &execution_target,
-                    &workflow_url_fallback,
-                    channel_fallback.as_deref(),
-                );
-                let enqueue = async {
-                    let target = resolved_target
-                        .ok_or_else(|| anyhow::anyhow!("No execution target specified"))?;
-                    shared::enqueue_by_target(&shared::ExecutionPlan {
-                        endpoint: jobworkerp_endpoint.clone(),
-                        target,
-                        args: args.clone(),
-                        job_timeout_sec,
-                    })
-                    .await
-                };
-
-                let pending = ExecutionRef {
-                    source_type: ExecutionSourceType::CronScheduler as i32,
-                    source_id: scheduler_id_value,
-                    source_name: job_name.clone(),
-                    jobworkerp_server_id: Some(JobworkerpServerId {
-                        value: jobworkerp_server_id_value,
-                    }),
-                    triggered_at,
-                    created_at: triggered_at,
-                    ..Default::default()
-                };
-
-                match shared::record_pending_then_update(&recorder, pending, enqueue).await {
-                    Ok(outcome) if outcome.success => {
-                        tracing::info!("Successfully executed job: {}", job_name);
-                    }
-                    Ok(outcome) => {
-                        outcome.log_failure(&format!("cron job '{job_name}'"));
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to enqueue job {}: {:#}", job_name, e);
-                    }
-                }
-            })
+        // Firings are not serialized: a firing still waiting for its jobs does not hold back
+        // the next one.
+        let job = Job::new_async_tz(data.crontab.as_str(), tz, move |_uuid, _l| {
+            let firing = firing.clone();
+            Box::pin(async move { firing.run().await })
         })?;
 
         let job_id = self.scheduler.add(job).await?;
@@ -370,7 +463,7 @@ impl DynamicSchedulerManager {
         if let Some(data) = &scheduler.data {
             data.name.hash(&mut hasher);
             data.crontab.hash(&mut hasher);
-            data.jobworkerp_server_id.hash(&mut hasher);
+            data.jobworkerp_server_ids.hash(&mut hasher);
             data.enabled.hash(&mut hasher);
             data.args.hash(&mut hasher);
             data.job_timeout_sec.hash(&mut hasher);
@@ -551,6 +644,153 @@ mod tests {
             ],
             || assert_eq!(resolve_cron_timezone(), chrono_tz::Asia::Tokyo),
         );
+    }
+
+    fn server(
+        id: i64,
+        enabled: bool,
+        ssl_enabled: bool,
+    ) -> proto::jobworkerp_conductor::data::JobworkerpServer {
+        use proto::jobworkerp_conductor::data::{JobworkerpServer, JobworkerpServerData};
+        JobworkerpServer {
+            id: Some(JobworkerpServerId { value: id }),
+            data: Some(JobworkerpServerData {
+                name: format!("server-{id}"),
+                host: format!("host{id}"),
+                port: "9000".to_string(),
+                ssl_enabled,
+                enabled,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn ids(values: &[i64]) -> Vec<JobworkerpServerId> {
+        values
+            .iter()
+            .map(|&value| JobworkerpServerId { value })
+            .collect()
+    }
+
+    fn store_with(
+        servers: Vec<proto::jobworkerp_conductor::data::JobworkerpServer>,
+    ) -> shared::LocalConfigStore {
+        let mut store = shared::LocalConfigStore::new();
+        for s in servers {
+            store.upsert_jobworkerp_server(s).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn firing_runs_on_the_enabled_servers_in_order() {
+        let store = store_with(vec![server(1, true, false), server(2, true, true)]);
+        let targets = firing_targets(&store, &ids(&[2, 1]));
+        assert_eq!(
+            targets.run,
+            vec![
+                (
+                    JobworkerpServerId { value: 2 },
+                    "https://host2:9000".to_string()
+                ),
+                (
+                    JobworkerpServerId { value: 1 },
+                    "http://host1:9000".to_string()
+                ),
+            ]
+        );
+        assert!(targets.skipped.is_empty());
+    }
+
+    #[test]
+    fn firing_skips_deleted_and_disabled_servers() {
+        let store = store_with(vec![server(1, true, false), server(2, false, false)]);
+        let targets = firing_targets(&store, &ids(&[3, 2, 1]));
+        assert_eq!(
+            targets.run,
+            vec![(
+                JobworkerpServerId { value: 1 },
+                "http://host1:9000".to_string()
+            )]
+        );
+        assert_eq!(
+            targets.skipped,
+            vec![
+                (JobworkerpServerId { value: 3 }, SkipReason::Deleted),
+                (JobworkerpServerId { value: 2 }, SkipReason::Disabled),
+            ]
+        );
+
+        let none_left = firing_targets(&store, &ids(&[2, 3]));
+        assert!(none_left.run.is_empty());
+        assert_eq!(none_left.skipped.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_scheduler_without_servers_is_not_registered() {
+        use proto::jobworkerp_conductor::data::{
+            cron_scheduler_data, CronSchedulerData, CronSchedulerId, WorkerExecution,
+        };
+        let scheduler = |id: i64, single: Option<i64>, servers: &[i64]| CronScheduler {
+            id: Some(CronSchedulerId { value: id }),
+            data: Some(CronSchedulerData {
+                name: format!("scheduler-{id}"),
+                crontab: "0 0 0 1 1 *".to_string(),
+                enabled: true,
+                jobworkerp_server_id: single.map(|value| JobworkerpServerId { value }),
+                jobworkerp_server_ids: ids(servers),
+                execution_target: Some(cron_scheduler_data::ExecutionTarget::Worker(
+                    WorkerExecution {
+                        worker_name: "w".to_string(),
+                        r#using: None,
+                    },
+                )),
+                ..Default::default()
+            }),
+        };
+        let mut store = shared::LocalConfigStore::new();
+        store
+            .upsert_cron_scheduler(scheduler(1, None, &[]))
+            .unwrap();
+        // A server that is not known yet is resolved at each firing, not at registration.
+        store
+            .upsert_cron_scheduler(scheduler(2, None, &[42]))
+            .unwrap();
+        // An older conductor announces the deprecated single server only.
+        store
+            .upsert_cron_scheduler(scheduler(3, Some(7), &[]))
+            .unwrap();
+        let manager = DynamicSchedulerManager::new_with_local_config(
+            Arc::new(std::sync::RwLock::new(store)),
+            shared::noop_execution_ref_recorder(),
+        )
+        .await;
+
+        manager
+            .add_scheduler_from_local(&CronSchedulerId { value: 1 })
+            .await
+            .unwrap();
+        assert_eq!(manager.active_job_count(), 0);
+        manager
+            .add_scheduler_from_local(&CronSchedulerId { value: 2 })
+            .await
+            .unwrap();
+        assert_eq!(manager.active_job_count(), 1);
+        manager
+            .add_scheduler_from_local(&CronSchedulerId { value: 3 })
+            .await
+            .unwrap();
+        assert_eq!(manager.active_job_count(), 2);
+    }
+
+    #[test]
+    fn skipped_servers_are_warned_about_only_when_they_change() {
+        let log = SkipLog::default();
+        let deleted = vec![(JobworkerpServerId { value: 3 }, SkipReason::Deleted)];
+        assert!(log.changed(&deleted));
+        assert!(!log.changed(&deleted));
+        assert!(log.changed(&[]));
+        assert!(!log.changed(&[]));
     }
 
     #[tokio::test]

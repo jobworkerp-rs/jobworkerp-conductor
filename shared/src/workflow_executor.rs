@@ -3,7 +3,39 @@ use jobworkerp_client::client::helper::JobTerminalOutcome;
 use jobworkerp_client::client::wrapper::JobworkerpClientWrapper;
 use jobworkerp_client::jobworkerp::data::{JobId, ResultStatus, StreamError};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long connecting to a jobworkerp server, or getting an enqueue answered, may take. A host
+/// that is powered off answers nothing, and a hung one accepts the connection but never replies;
+/// without a limit the caller would wait for minutes, or for ever.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Opens a client to a jobworkerp server, giving up after [`RESPONSE_TIMEOUT`].
+pub async fn connect(endpoint: &str) -> Result<JobworkerpClientWrapper> {
+    within_limit(
+        endpoint,
+        "connection",
+        JobworkerpClientWrapper::new(endpoint, None),
+    )
+    .await
+}
+
+/// Runs `step` against `endpoint`, failing once [`RESPONSE_TIMEOUT`] passes.
+async fn within_limit<T>(
+    endpoint: &str,
+    what: &str,
+    step: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(RESPONSE_TIMEOUT, step).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "no {what} to {endpoint} within {} seconds",
+            RESPONSE_TIMEOUT.as_secs()
+        )),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WorkflowExecutionOutcome {
@@ -110,6 +142,10 @@ pub async fn execute_worker_by_name(
 /// Streaming-first workflow enqueue: returns the immediate `job_id` (when the runner supports
 /// streaming) plus a future resolving to the terminal outcome, so the caller can record the
 /// running job before it finishes (see `record_pending_then_update`).
+///
+/// Connecting and getting the enqueue answered must finish within [`RESPONSE_TIMEOUT`]; the wait
+/// for the job to finish is not limited here. jobworkerp answers a streaming enqueue as soon as the
+/// job is queued, and the client defers the blocking fallback into the terminal future.
 pub async fn execute_workflow_stream_first(
     workflow_url: &str,
     jobworkerp_endpoint: &str,
@@ -117,23 +153,27 @@ pub async fn execute_workflow_stream_first(
     channel: Option<&str>,
     job_timeout_sec: Option<u32>,
 ) -> Result<crate::execution_ref_recorder::EnqueuedJob> {
-    let client_wrapper = JobworkerpClientWrapper::new(jobworkerp_endpoint, None).await?;
     let input = args.unwrap_or("{}");
-    let (job_id, terminal) = client_wrapper
-        .execute_workflow_stream_first_with_job_timeout(
-            workflow_url,
-            input,
-            channel,
-            job_timeout_sec,
-        )
-        .await?;
+    let (job_id, terminal) = within_limit(jobworkerp_endpoint, "answer to the enqueue", async {
+        JobworkerpClientWrapper::new(jobworkerp_endpoint, None)
+            .await?
+            .execute_workflow_stream_first_with_job_timeout(
+                workflow_url,
+                input,
+                channel,
+                job_timeout_sec,
+            )
+            .await
+    })
+    .await?;
     Ok(crate::execution_ref_recorder::EnqueuedJob::from_terminal(
         job_id, terminal,
     ))
 }
 
 /// Streaming-first enqueue of a pre-registered worker by name (analogous to
-/// `execute_workflow_stream_first`): returns the immediate `job_id` plus the terminal future.
+/// `execute_workflow_stream_first`, with the same time limit): returns the immediate `job_id`
+/// plus the terminal future.
 pub async fn execute_worker_by_name_stream_first(
     worker_name: &str,
     jobworkerp_endpoint: &str,
@@ -141,7 +181,6 @@ pub async fn execute_worker_by_name_stream_first(
     using: Option<&str>,
     job_timeout_sec: Option<u32>,
 ) -> Result<crate::execution_ref_recorder::EnqueuedJob> {
-    let client_wrapper = JobworkerpClientWrapper::new(jobworkerp_endpoint, None).await?;
     // Args may contain user-supplied secrets (API keys, connection strings). Never log content,
     // even at trace — keep to shape info (presence/length) so trace can be enabled in environments
     // where secrets may flow through.
@@ -176,14 +215,18 @@ pub async fn execute_worker_by_name_stream_first(
         args_json_top_keys = ?args_json.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()),
         "workflow_executor: parsed args_json kind / top-level keys"
     );
-    let (job_id, terminal) = client_wrapper
-        .execute_worker_by_name_stream_first_with_job_timeout(
-            worker_name,
-            args_json,
-            using,
-            job_timeout_sec,
-        )
-        .await?;
+    let (job_id, terminal) = within_limit(jobworkerp_endpoint, "answer to the enqueue", async {
+        JobworkerpClientWrapper::new(jobworkerp_endpoint, None)
+            .await?
+            .execute_worker_by_name_stream_first_with_job_timeout(
+                worker_name,
+                args_json,
+                using,
+                job_timeout_sec,
+            )
+            .await
+    })
+    .await?;
     Ok(crate::execution_ref_recorder::EnqueuedJob::from_terminal(
         job_id, terminal,
     ))

@@ -18,6 +18,7 @@ command-utils = { path = "../../modules/command-utils" }
 infra-utils = { path = "../../modules/infra-utils" }
 infra = { path = "../infra" }
 app = { path = "../app" }
+jobworkerp-client = { path = "../../modules/jobworkerp-client" }
 
 
 anyhow = { workspace = true }

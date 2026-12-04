@@ -12,6 +12,9 @@ pub fn handle_error(err: &anyhow::Error) -> tonic::Status {
         }
         Some(UiEventHandlerError::NotFound(msg)) => tonic::Status::not_found(msg.clone()),
         Some(UiEventHandlerError::AlreadyExists(msg)) => tonic::Status::already_exists(msg.clone()),
+        Some(UiEventHandlerError::InvalidArgument(msg)) => {
+            tonic::Status::invalid_argument(msg.clone())
+        }
         Some(UiEventHandlerError::FailedPrecondition(msg)) => {
             tonic::Status::failed_precondition(msg.clone())
         }
@@ -49,5 +52,20 @@ fn map_db_error(err: &dyn DatabaseError) -> tonic::Status {
     } else {
         tracing::warn!("unknown db error occurred: {:?}", err);
         tonic::Status::unavailable(format!("db error: {err:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_argument_maps_to_invalid_argument_status() {
+        let err = anyhow::Error::from(UiEventHandlerError::InvalidArgument(
+            "Invalid crontab".to_string(),
+        ));
+        let status = handle_error(&err);
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "Invalid crontab");
     }
 }

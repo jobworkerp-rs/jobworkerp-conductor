@@ -1,3 +1,4 @@
+use crate::app::cache_invalidation::clear_cached_lookups;
 use anyhow::Result;
 use async_trait::async_trait;
 use infra::error::UiEventHandlerError;
@@ -297,14 +298,13 @@ impl JobworkerpServerApp for JobworkerpServerAppImpl {
 impl JobworkerpServerAppImpl {
     /// Drops the cached lookups of a server by id and by each of `names`.
     async fn clear_cached(&self, id: &JobworkerpServerId, names: &[&str]) {
-        let _ = self
-            .delete_cache(&Arc::new(Self::find_cache_key(&id.value)))
-            .await;
-        for name in names {
-            let _ = self
-                .delete_cache(&Arc::new(Self::find_by_name_cache_key(name)))
-                .await;
-        }
+        clear_cached_lookups::<_, JobworkerpServer>(
+            self,
+            Self::find_cache_key(&id.value),
+            names,
+            Self::find_by_name_cache_key,
+        )
+        .await;
     }
 }
 

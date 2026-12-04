@@ -4,6 +4,8 @@ use super::app::config_management::ConfigManagementAppImpl;
 use super::app::cron_scheduler::CronSchedulerAppImpl;
 use super::app::execution_status::ExecutionStatusAppImpl;
 use super::app::jobworkerp_server::JobworkerpServerAppImpl;
+use super::app::node_registration::{NodeRegistrationAppImpl, NodeRegistrationSettings};
+use super::app::server_operation::ServerOperationAppImpl;
 use super::app::slack_event_handler::SlackEventHandlerAppImpl;
 use super::app::source_resolver::CronSourceResolver;
 use super::app::worker_result_handler::WorkerResultHandlerAppImpl;
@@ -25,12 +27,19 @@ pub struct AppModule {
     pub slack_event_handler_app: Arc<SlackEventHandlerAppImpl>,
     pub config_management_app: Arc<ConfigManagementAppImpl>,
     pub execution_status_app: Arc<ExecutionStatusAppImpl>,
+    pub server_operation_app: Arc<ServerOperationAppImpl>,
+    pub node_registration_app: Arc<NodeRegistrationAppImpl>,
     /// Phase 4: NotificationServiceをDI原則に従ってAppModule内で管理
     pub notification_service: Arc<dyn ConfigChangeNotificationService>,
 }
 
 impl AppModule {
-    pub async fn new_by_env(repositories: RepositoryModule) -> Self {
+    /// `node_registration` is read by the caller at start-up, so a bad
+    /// setting stops the process with an error rather than a panic here.
+    pub async fn new_by_env(
+        repositories: RepositoryModule,
+        node_registration: NodeRegistrationSettings,
+    ) -> Self {
         // TODO memory cache をinfraでも利用する場合はinfra層でモジュール化しておく
         let mc_config = envy::prefixed("MEMORY_CACHE_")
             .from_env::<MemoryCacheConfig>()
@@ -86,17 +95,37 @@ impl AppModule {
             repositories.jobworkerp_server_repository.clone(),
         ));
 
+        let execution_status_app = Arc::new(ExecutionStatusAppImpl::new(
+            repositories.execution_ref_repository,
+            repositories.jobworkerp_server_repository.clone(),
+            source_resolver,
+        ));
+
+        // Creates and moves servers through the server app, which announces
+        // the change to every handler.
+        let node_registration_app = Arc::new(NodeRegistrationAppImpl::new(
+            jobworkerp_server_app.clone(),
+            repositories.jobworkerp_node_repository,
+            node_registration,
+        ));
+
+        // Records its executions through the execution-status app, and shows
+        // the node status of self-registered servers (both one-way).
+        let server_operation_app = Arc::new(ServerOperationAppImpl::new(
+            repositories.jobworkerp_server_repository.clone(),
+            execution_status_app.clone(),
+            node_registration_app.clone(),
+        ));
+
         AppModule {
             worker_result_handler_app,
             jobworkerp_server_app,
             cron_scheduler_app,
             slack_event_handler_app,
             config_management_app,
-            execution_status_app: Arc::new(ExecutionStatusAppImpl::new(
-                repositories.execution_ref_repository,
-                repositories.jobworkerp_server_repository.clone(),
-                source_resolver,
-            )),
+            execution_status_app,
+            server_operation_app,
+            node_registration_app,
             notification_service,
         }
     }

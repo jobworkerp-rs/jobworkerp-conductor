@@ -181,9 +181,12 @@ async fn run_legacy_mode(toml_file: &str) -> Result<(), Box<dyn std::error::Erro
 async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!("Phase 4: Starting DB-driven UI Event Handler");
 
+    // Read before anything starts, so a bad setting stops the start-up.
+    let node_registration = app::app::node_registration::NodeRegistrationSettings::from_env()?;
+
     // 1. Initialize App layer (NotificationService is also initialized automatically)
     let repositories = infra::infra::module::RepositoryModule::new_by_env().await;
-    let app_module = app::module::AppModule::new_by_env(repositories).await;
+    let app_module = app::module::AppModule::new_by_env(repositories, node_registration).await;
 
     tracing::info!("App layer initialized (NotificationService integrated)");
 
@@ -206,6 +209,16 @@ async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + S
         "Initial config loaded: {} total configs",
         initial_config.total_count()
     );
+
+    // Bound before anything is started, so a bad MCP setting stops the
+    // start-up instead of surfacing in a background task later.
+    let mcp_server = match mcp_server::McpConfig::from_env()? {
+        Some(config) => Some(
+            mcp_server::McpServer::bind(config, app_module_arc.server_operation_app.clone())
+                .await?,
+        ),
+        None => None,
+    };
 
     // 4. Create and start EventHandlerServerManager (NotificationService obtained from AppModule)
     let mut server_manager = initialization_layer
@@ -236,6 +249,17 @@ async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + S
     //    NotificationService instance is used, ensuring reliable notification delivery.
     tracing::info!("gRPC server starting...");
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+    let mcp_server = mcp_server.map(|server| {
+        let shutdown = wait_for_shutdown_request(shutdown_sender.subscribe());
+        tokio::spawn(async move {
+            // Logged when it happens: the result is only collected at the
+            // end, and the rest of conductor keeps running without MCP.
+            server
+                .serve(shutdown)
+                .await
+                .inspect_err(|e| tracing::error!("the MCP server stopped: {e:#}"))
+        })
+    });
     let grpc_app_module = app_module_arc.clone();
     let mut grpc_server = tokio::spawn(async move {
         grpc_admin::start_front_server_with_app_module_and_shutdown(
@@ -264,11 +288,16 @@ async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + S
 
     match grpc_server_result {
         Some(result) => {
+            // The gRPC server ended on its own; the MCP server still waits.
+            let _ = shutdown_sender.send(true);
             result??;
         }
         None => {
             grpc_server.await??;
         }
+    }
+    if let Some(mcp_server) = mcp_server {
+        mcp_server.await??;
     }
 
     tracing::info!("DB-driven UI Event Handler stopped");

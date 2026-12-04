@@ -9,10 +9,12 @@ import "jobworkerp_conductor/data/common.proto";
 // Configuration information for schedulers that periodically execute workflows based on cron schedule expressions
 message CronSchedulerData {
   string name = 1;                              // Scheduler name (unique identifier)
-  JobworkerpServerId jobworkerp_server_id = 2;  // Target jobworkerp server ID for execution
+  // DEPRECATED: the first of jobworkerp_server_ids, filled on read for old clients.
+  // On write it is used only when jobworkerp_server_ids is empty.
+  JobworkerpServerId jobworkerp_server_id = 2;
   string workflow_url = 3;                      // DEPRECATED: backward compat only (use execution_target)
   optional string channel = 4;                  // DEPRECATED: backward compat only (use execution_target)
-  string crontab = 5;                           // Cron expression (e.g., "0 */5 * * *" - every 5 minutes)
+  string crontab = 5;                           // Cron expression (6 fields including seconds, e.g., "0 */5 * * * *" - every 5 minutes; validated on save)
   bool enabled = 6;                             // Scheduler enabled/disabled state
   optional string description = 7;              // Scheduler description text (optional)
   int64 created_at = 8;                         // Creation timestamp (Unix timestamp in seconds)
@@ -27,6 +29,9 @@ message CronSchedulerData {
     WorkflowExecution workflow = 13;   // URL execution mode (WORKFLOW runner only)
     WorkerExecution worker = 14;       // Worker execution mode (any runner type)
   }
+  // jobworkerp servers to run on. Every enabled one runs at each firing; disabled and
+  // deleted servers are skipped when firing. 1 to 32 distinct servers.
+  repeated JobworkerpServerId jobworkerp_server_ids = 15;
 }
 
 // Unique ID for cron scheduler
