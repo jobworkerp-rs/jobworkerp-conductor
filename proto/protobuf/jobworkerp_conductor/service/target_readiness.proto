@@ -1,0 +1,228 @@
+syntax = "proto3";
+
+package jobworkerp_conductor.service;
+
+import "jobworkerp_conductor/data/common.proto";
+import "jobworkerp_conductor/data/jobworkerp_server.proto";
+
+// Whether an execution target can run on each jobworkerp server, judged by conductor (which
+// reaches every server, unlike a browser). The judgment is advisory: it never blocks a firing.
+service TargetReadinessService {
+  // Readiness of an execution target (a draft, not yet saved) on each server.
+  rpc CheckReadiness(CheckReadinessRequest) returns (CheckReadinessResponse);
+  // Registers the source server's worker on the target servers, or aligns their worker of the
+  // same name with it. The runner settings are copied whole, so values a host keeps on purpose
+  // (a log prefix, for example) are overwritten too. On a Scalable jobworkerp, a process that
+  // does not follow worker changes may accept jobs with the old definition for a while.
+  // NOT_FOUND when the source server has no such worker.
+  rpc SyncWorker(SyncWorkerRequest) returns (SyncWorkerResponse);
+}
+
+// A workflow definition the UI stores in a worker of its own (the managed worker).
+message InlineWorkflow {
+  string definition = 1;        // YAML or JSON
+  optional string channel = 2;  // the managed worker's channel; reported as TARGET_CHANNEL
+}
+
+message CheckReadinessRequest {
+  oneof target {
+    jobworkerp_conductor.data.WorkerExecution worker = 1;
+    jobworkerp_conductor.data.WorkflowExecution workflow = 2;
+    InlineWorkflow inline_workflow = 3;
+  }
+  // 1 to 32 distinct servers to judge.
+  repeated jobworkerp_conductor.data.JobworkerpServerId server_ids = 4;
+  // The server whose worker the others are compared with. When unset, the first enabled and
+  // reachable server of server_ids that has the worker.
+  optional jobworkerp_conductor.data.JobworkerpServerId reference_server_id = 5;
+  // The setting's args, to resolve $workflow.input in the workflow definition. Leave unset when
+  // the trigger reshapes the args (Slack events, result handlers).
+  optional string args = 6;
+  // Further servers to look for a missing worker on (for available_on), such as servers being
+  // removed from the setting. They are not judged themselves.
+  repeated jobworkerp_conductor.data.JobworkerpServerId source_candidate_server_ids = 7;
+}
+
+message CheckReadinessResponse {
+  // server_ids in order, then the reference server when it is not among them (requested = false).
+  repeated ServerReadiness servers = 1;
+  // Dependencies of the workflow whose names could not be resolved; the same for every server.
+  repeated UnresolvedDependency unresolved = 2;
+  // Notes about the target itself rather than a server.
+  repeated TargetNotice notices = 3;
+  optional jobworkerp_conductor.data.JobworkerpServerId reference_server_id = 4;
+}
+
+enum ReadinessState {
+  READINESS_STATE_UNSPECIFIED = 0;
+  READINESS_STATE_READY = 1;         // no issue, or INFO only
+  READINESS_STATE_HAS_WARNINGS = 2;  // WARNING, no ERROR
+  READINESS_STATE_NOT_READY = 3;     // at least one ERROR
+  READINESS_STATE_UNREACHABLE = 4;
+  READINESS_STATE_DISABLED = 5;
+  READINESS_STATE_DELETED = 6;
+}
+
+message ServerReadiness {
+  jobworkerp_conductor.data.JobworkerpServerId server_id = 1;
+  bool requested = 2;
+  ReadinessState state = 3;
+  repeated ReadinessIssue issues = 4;
+  // The channels the server's worker instances serve; empty when it reports none.
+  repeated ChannelStat channels = 5;
+  int32 active_instance_count = 6;
+  // The target worker on this server, when the target is a worker and the server has it.
+  optional WorkerSummary worker = 7;
+  // Why the server could not be asked (UNREACHABLE).
+  optional string error = 8;
+}
+
+message ChannelStat {
+  string name = 1;               // empty for the default channel
+  bool is_default = 2;
+  uint32 concurrency = 3;        // the total over the active instances
+  int32 active_instances = 4;    // 0 when only instances that stopped answering serve it
+}
+
+enum IssueCode {
+  ISSUE_CODE_UNSPECIFIED = 0;
+  ISSUE_CODE_WORKER_MISSING = 1;
+  ISSUE_CODE_RUNNER_MISSING = 2;
+  ISSUE_CODE_CHANNEL_MISSING = 3;
+  // Only instances that stopped answering serve the channel (Scalable, until they are cleaned up).
+  ISSUE_CODE_CHANNEL_INACTIVE = 4;
+  ISSUE_CODE_WORKER_DIFFERS = 5;
+  ISSUE_CODE_RUNNER_SETTINGS_SCHEMA_DIFFERS = 6;
+  ISSUE_CODE_CHANNELS_UNREPORTED = 7;
+}
+
+enum IssueSeverity {
+  ISSUE_SEVERITY_UNSPECIFIED = 0;
+  ISSUE_SEVERITY_ERROR = 1;
+  ISSUE_SEVERITY_WARNING = 2;
+  ISSUE_SEVERITY_INFO = 3;
+}
+
+enum IssueOrigin {
+  ISSUE_ORIGIN_UNSPECIFIED = 0;
+  ISSUE_ORIGIN_TARGET = 1;          // the worker or runner the setting runs
+  ISSUE_ORIGIN_TARGET_CHANNEL = 2;  // the setting's channel, or the managed worker's (inline)
+  ISSUE_ORIGIN_WORKER_CHANNEL = 3;  // the channel of the target worker
+  ISSUE_ORIGIN_WORKFLOW_TASK = 4;   // used by a task of the workflow (task_path tells which)
+}
+
+message ReadinessIssue {
+  IssueCode code = 1;
+  IssueSeverity severity = 2;
+  string subject = 3;  // the worker, runner or channel name ("[default]" for the default channel)
+  IssueOrigin origin = 4;
+  optional string task_path = 5;  // e.g. "do[2].summarize"; nested workflows join with " > "
+  // WORKER_MISSING: the servers that have the worker.
+  repeated jobworkerp_conductor.data.JobworkerpServerId available_on = 6;
+  // WORKER_DIFFERS: the fields that differ from the reference server's worker.
+  repeated WorkerField differing_fields = 7;
+  optional string detail = 8;
+}
+
+enum WorkerField {
+  WORKER_FIELD_UNSPECIFIED = 0;
+  WORKER_FIELD_RUNNER_NAME = 1;
+  WORKER_FIELD_RUNNER_SETTINGS = 2;
+  WORKER_FIELD_CHANNEL = 3;
+  WORKER_FIELD_RETRY_POLICY = 4;
+  WORKER_FIELD_QUEUE_TYPE = 5;
+  WORKER_FIELD_RESPONSE_TYPE = 6;
+  WORKER_FIELD_STORE_SUCCESS = 7;
+  WORKER_FIELD_STORE_FAILURE = 8;
+  WORKER_FIELD_USE_STATIC = 9;
+  WORKER_FIELD_BROADCAST_RESULTS = 10;
+  WORKER_FIELD_PERIODIC_INTERVAL = 11;
+}
+
+// A worker without its runner settings, which may hold secrets such as API keys.
+message WorkerSummary {
+  string runner_name = 1;
+  optional string channel = 2;              // unset for the default channel
+  optional WorkerRetryPolicy retry_policy = 3;
+  string queue_type = 4;                    // jobworkerp's enum name, e.g. "NORMAL"
+  string response_type = 5;                 // e.g. "DIRECT"
+  bool store_success = 6;
+  bool store_failure = 7;
+  bool use_static = 8;
+  bool broadcast_results = 9;
+  uint32 periodic_interval = 10;
+  // Digests keyed anew for every response: equal values within one response mean equal
+  // settings (or settings schemas); they cannot be compared across responses.
+  string settings_digest = 11;
+  string settings_schema_digest = 12;
+  // The description carries the marker of a worker the conductor UI manages.
+  bool managed = 13;
+}
+
+// conductor's protos do not import jobworkerp's, so the policy is restated here.
+message WorkerRetryPolicy {
+  string type = 1;  // jobworkerp's RetryType name, e.g. "EXPONENTIAL"
+  uint32 interval = 2;
+  uint32 max_interval = 3;
+  uint32 max_retry = 4;
+  float basis = 5;
+}
+
+enum DependencyKind {
+  DEPENDENCY_KIND_UNSPECIFIED = 0;
+  DEPENDENCY_KIND_WORKER = 1;
+  DEPENDENCY_KIND_RUNNER = 2;
+  DEPENDENCY_KIND_CHANNEL = 3;
+  DEPENDENCY_KIND_WORKFLOW = 4;
+}
+
+message UnresolvedDependency {
+  DependencyKind kind = 1;
+  string task_path = 2;
+  string expression = 3;
+}
+
+enum NoticeCode {
+  NOTICE_CODE_UNSPECIFIED = 0;
+  // The workflow URL is a file path, which each host resolves on its own file system.
+  NOTICE_CODE_LOCAL_WORKFLOW_PATH = 1;
+  // The definition could not be fetched or parsed; its dependencies were not judged.
+  NOTICE_CODE_DEFINITION_UNAVAILABLE = 2;
+}
+
+message TargetNotice {
+  NoticeCode code = 1;
+  optional string detail = 2;
+}
+
+message SyncWorkerRequest {
+  string worker_name = 1;
+  jobworkerp_conductor.data.JobworkerpServerId source_server_id = 2;
+  // 1 to 32 distinct servers, other than the source.
+  repeated jobworkerp_conductor.data.JobworkerpServerId target_server_ids = 3;
+  // Write even when the runner's settings schema differs from the source server's.
+  bool accept_settings_schema_difference = 4;
+  // Overwrite a worker of the same name that uses another runner.
+  bool allow_runner_change = 5;
+}
+
+enum SyncOutcome {
+  SYNC_OUTCOME_UNSPECIFIED = 0;
+  SYNC_OUTCOME_CREATED = 1;
+  SYNC_OUTCOME_UPDATED = 2;
+  SYNC_OUTCOME_UNCHANGED = 3;
+  // Not written, for a reason `issues` or `message` gives; the request may be changed and sent again.
+  SYNC_OUTCOME_REFUSED = 4;
+  SYNC_OUTCOME_FAILED = 5;
+}
+
+message SyncWorkerResult {
+  jobworkerp_conductor.data.JobworkerpServerId server_id = 1;
+  SyncOutcome outcome = 2;
+  repeated ReadinessIssue issues = 3;
+  optional string message = 4;
+}
+
+message SyncWorkerResponse {
+  repeated SyncWorkerResult results = 1;  // in the order of target_server_ids
+}

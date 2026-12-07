@@ -8,6 +8,7 @@ use super::app::node_registration::{NodeRegistrationAppImpl, NodeRegistrationSet
 use super::app::server_operation::ServerOperationAppImpl;
 use super::app::slack_event_handler::SlackEventHandlerAppImpl;
 use super::app::source_resolver::CronSourceResolver;
+use super::app::target_readiness::TargetReadinessAppImpl;
 use super::app::worker_result_handler::WorkerResultHandlerAppImpl;
 use infra::infra::module::RepositoryModule;
 use memory_utils::cache::stretto::{new_memory_cache, MemoryCacheConfig};
@@ -29,6 +30,7 @@ pub struct AppModule {
     pub execution_status_app: Arc<ExecutionStatusAppImpl>,
     pub server_operation_app: Arc<ServerOperationAppImpl>,
     pub node_registration_app: Arc<NodeRegistrationAppImpl>,
+    pub target_readiness_app: Arc<TargetReadinessAppImpl>,
     /// Phase 4: NotificationServiceをDI原則に従ってAppModule内で管理
     pub notification_service: Arc<dyn ConfigChangeNotificationService>,
 }
@@ -117,6 +119,12 @@ impl AppModule {
             node_registration_app.clone(),
         ));
 
+        // Reads servers through the server app, whose cache follows server changes.
+        let target_readiness_app = Arc::new(
+            TargetReadinessAppImpl::new(jobworkerp_server_app.clone())
+                .expect("Failed to create the HTTP client of the readiness check"),
+        );
+
         AppModule {
             worker_result_handler_app,
             jobworkerp_server_app,
@@ -126,6 +134,7 @@ impl AppModule {
             execution_status_app,
             server_operation_app,
             node_registration_app,
+            target_readiness_app,
             notification_service,
         }
     }

@@ -3,6 +3,7 @@ use crate::proto::jobworkerp_conductor::service::cron_scheduler_service_server::
 use crate::proto::jobworkerp_conductor::service::execution_status_service_server::ExecutionStatusServiceServer;
 use crate::proto::jobworkerp_conductor::service::jobworkerp_server_service_server::JobworkerpServerServiceServer;
 use crate::proto::jobworkerp_conductor::service::slack_event_handler_service_server::SlackEventHandlerServiceServer;
+use crate::proto::jobworkerp_conductor::service::target_readiness_service_server::TargetReadinessServiceServer;
 use crate::proto::jobworkerp_conductor::service::worker_result_handler_service_server::WorkerResultHandlerServiceServer;
 use crate::proto::FILE_DESCRIPTOR_SET;
 use crate::service::config_management::ConfigManagementGrpcImpl;
@@ -11,6 +12,7 @@ use crate::service::execution_status::ExecutionStatusGrpcImpl;
 use crate::service::jobworkerp_server::JobworkerpServerGrpcImpl;
 use crate::service::node_registration::NodeRegistrationGrpcImpl;
 use crate::service::slack_event_handler::SlackEventHandlerGrpcImpl;
+use crate::service::target_readiness::TargetReadinessGrpcImpl;
 use crate::service::worker_result_handler::WorkerResultHandlerGrpcImpl;
 use anyhow::Result;
 use app::app::node_registration::NodeRegistrationSettings;
@@ -61,6 +63,7 @@ where
     let slack_event_handler = SlackEventHandlerGrpcImpl::new(app_module.slack_event_handler_app);
     let config_management = ConfigManagementGrpcImpl::new(app_module.config_management_app);
     let execution_status = ExecutionStatusGrpcImpl::new(app_module.execution_status_app);
+    let target_readiness = TargetReadinessGrpcImpl::new(app_module.target_readiness_app);
     let node_registration = NodeRegistrationGrpcImpl::server(app_module.node_registration_app);
     if use_web {
         Server::builder()
@@ -85,6 +88,9 @@ where
             .add_service(enable_grpc_web(ExecutionStatusServiceServer::new(
                 execution_status,
             )))
+            .add_service(enable_grpc_web(TargetReadinessServiceServer::new(
+                target_readiness,
+            )))
             .add_service(reflection)
             // Nodes call it over plain gRPC, never from a browser.
             .add_optional_service(node_registration)
@@ -103,6 +109,7 @@ where
             .add_service(SlackEventHandlerServiceServer::new(slack_event_handler))
             .add_service(ConfigManagementServiceServer::new(config_management))
             .add_service(ExecutionStatusServiceServer::new(execution_status))
+            .add_service(TargetReadinessServiceServer::new(target_readiness))
             .add_optional_service(node_registration)
             .serve_with_shutdown(addr, async {
                 shutdown.await;
@@ -164,6 +171,7 @@ where
         SlackEventHandlerGrpcImpl::new(app_module.slack_event_handler_app.clone());
     let config_management = ConfigManagementGrpcImpl::new(app_module.config_management_app.clone());
     let execution_status = ExecutionStatusGrpcImpl::new(app_module.execution_status_app.clone());
+    let target_readiness = TargetReadinessGrpcImpl::new(app_module.target_readiness_app.clone());
     let node_registration =
         NodeRegistrationGrpcImpl::server(app_module.node_registration_app.clone());
 
@@ -192,6 +200,9 @@ where
             .add_service(enable_grpc_web(ExecutionStatusServiceServer::new(
                 execution_status,
             )))
+            .add_service(enable_grpc_web(TargetReadinessServiceServer::new(
+                target_readiness,
+            )))
             .add_service(reflection)
             // Nodes call it over plain gRPC, never from a browser.
             .add_optional_service(node_registration)
@@ -210,6 +221,7 @@ where
             .add_service(SlackEventHandlerServiceServer::new(slack_event_handler))
             .add_service(ConfigManagementServiceServer::new(config_management))
             .add_service(ExecutionStatusServiceServer::new(execution_status))
+            .add_service(TargetReadinessServiceServer::new(target_readiness))
             .add_optional_service(node_registration)
             .serve_with_shutdown(addr, async {
                 shutdown.await;

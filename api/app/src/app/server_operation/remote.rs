@@ -15,7 +15,8 @@ use infra::error::UiEventHandlerError;
 use jobworkerp_client::client::helper::UseJobworkerpClientHelper;
 use jobworkerp_client::client::wrapper::JobworkerpClientWrapper;
 use jobworkerp_client::jobworkerp::data::{
-    Empty, JobExecutionOverrides, ResponseType, ResultStatus,
+    Empty, JobExecutionOverrides, ResponseType, ResultStatus, RunnerData, RunnerId, WorkerData,
+    WorkerId,
 };
 use jobworkerp_client::jobworkerp::function::data::{
     FunctionCallOptions, FunctionResult, FunctionSpecs, WorkerOptions,
@@ -42,11 +43,11 @@ const REPLY_GRACE: Duration = Duration::from_secs(10);
 const METHOD_DELIMITER: &str = "___";
 /// The name jobworkerp's channel list shows for the channel used when none is
 /// given. Shown to callers for that channel everywhere.
-const DEFAULT_CHANNEL_LABEL: &str = "[default]";
+pub(crate) const DEFAULT_CHANNEL_LABEL: &str = "[default]";
 /// The name a worker instance reports for that same channel.
 const DEFAULT_CHANNEL_INTERNAL: &str = "__default_job_channel__";
 
-fn is_default_channel(name: &str) -> bool {
+pub(crate) fn is_default_channel(name: &str) -> bool {
     name.is_empty() || name == DEFAULT_CHANNEL_LABEL || name == DEFAULT_CHANNEL_INTERNAL
 }
 
@@ -80,15 +81,15 @@ fn awaitable_worker_options(channel: Option<String>) -> WorkerOptions {
     }
 }
 
-/// The function output is JSON text when the runner has a result schema and
-/// plain text otherwise.
-fn parse_output(output: &str) -> Value {
-    serde_json::from_str(output).unwrap_or_else(|_| Value::String(output.to_string()))
+/// jobworkerp passes JSON as text and falls back to plain text (function
+/// outputs without a result schema, workflow inputs that are not JSON).
+pub(crate) fn json_or_text(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
 }
 
 /// Schemas travel as JSON text; an empty one means "none".
 fn parse_schema(schema: &str) -> Option<Value> {
-    (!schema.trim().is_empty()).then(|| parse_output(schema))
+    (!schema.trim().is_empty()).then(|| json_or_text(schema))
 }
 
 fn function_kind(specs: &FunctionSpecs) -> FunctionKind {
@@ -204,7 +205,7 @@ impl CallOutcome {
             status,
             // A streamed call delivers the output in pieces; a plain one in one item.
             output: Some(if results.len() == 1 {
-                parse_output(&last.output)
+                json_or_text(&last.output)
             } else {
                 Value::String(results.iter().map(|r| r.output.as_str()).collect())
             }),
@@ -214,9 +215,9 @@ impl CallOutcome {
 }
 
 /// A registered, enabled server and the client to reach it.
-pub(super) struct OperableServer {
-    pub(super) id: JobworkerpServerId,
-    pub(super) data: JobworkerpServerData,
+pub(crate) struct OperableServer {
+    pub(crate) id: JobworkerpServerId,
+    pub(crate) data: JobworkerpServerData,
 }
 
 impl OperableServer {
@@ -224,12 +225,12 @@ impl OperableServer {
         &self.data.name
     }
 
-    pub(super) async fn connect(&self) -> Result<Connection<'_>> {
+    pub(crate) async fn connect(&self) -> Result<Connection> {
         let client = connect_server(&self.data).await.map_err(|e| {
             runtime_error(format!("cannot connect to server '{}': {e:#}", self.name()))
         })?;
         Ok(Connection {
-            server: self.name(),
+            server: self.name().to_string(),
             client,
         })
     }
@@ -255,7 +256,7 @@ pub(super) async fn probe(data: JobworkerpServerData) -> ServerSummary {
     // they run on is what a caller chooses a server by.
     let active = async {
         let connection = Connection {
-            server: &data.name,
+            server: data.name.clone(),
             client: connect_server(&data).await?,
         };
         connection
@@ -284,14 +285,14 @@ pub(super) async fn probe(data: JobworkerpServerData) -> ServerSummary {
 
 /// An open connection to one server. Its methods name the server in their
 /// errors, since a caller may be working on several at once.
-pub(super) struct Connection<'a> {
-    server: &'a str,
+pub(crate) struct Connection {
+    server: String,
     client: JobworkerpClientWrapper,
 }
 
-impl Connection<'_> {
+impl Connection {
     fn failed(&self, action: &str, status: &tonic::Status) -> anyhow::Error {
-        remote_error(self.server, action, status_cause(status))
+        remote_error(&self.server, action, status_cause(status))
     }
 
     pub(super) async fn channels(&self) -> Result<Vec<ChannelInfo>> {
@@ -317,6 +318,18 @@ impl Connection<'_> {
 
     pub(super) async fn worker_instances(&self) -> Result<Vec<WorkerInstanceInfo>> {
         self.instances(FindInstanceListRequest::default()).await
+    }
+
+    /// The worker instances that answer, and all that are registered
+    /// (including those that stopped answering and are not cleaned up yet).
+    pub(crate) async fn active_and_all_instances(
+        &self,
+    ) -> Result<(Vec<WorkerInstanceInfo>, Vec<WorkerInstanceInfo>)> {
+        let list = |active_only| FindInstanceListRequest {
+            active_only: Some(active_only),
+            ..Default::default()
+        };
+        tokio::try_join!(self.instances(list(true)), self.instances(list(false)))
     }
 
     async fn instances(&self, request: FindInstanceListRequest) -> Result<Vec<WorkerInstanceInfo>> {
@@ -386,7 +399,7 @@ impl Connection<'_> {
             .client
             .find_function_list(None, Arc::new(HashMap::new()), false, false)
             .await
-            .map_err(|e| remote_error(self.server, "listing functions", format!("{e:#}")))?
+            .map_err(|e| remote_error(&self.server, "listing functions", format!("{e:#}")))?
             .into_iter()
             .map(function_summary)
             .collect())
@@ -417,14 +430,14 @@ impl Connection<'_> {
         };
         specs
             .map(function_detail)
-            .ok_or_else(|| no_such_function(self.server, kind, name))
+            .ok_or_else(|| no_such_function(&self.server, kind, name))
     }
 
     /// A failed call. "Not found" from the server names nothing, so the
     /// function that was asked for is added.
     fn call_failed(&self, request: &ExecuteRequest, status: &tonic::Status) -> anyhow::Error {
         if status.code() == tonic::Code::NotFound {
-            return no_such_function(self.server, request.target.kind(), &call_name(request));
+            return no_such_function(&self.server, request.target.kind(), &call_name(request));
         }
         self.failed("the call", status)
     }
@@ -590,12 +603,7 @@ impl Connection<'_> {
     /// False when the server has no worker of that name.
     pub(super) async fn delete_worker(&self, name: &str) -> Result<bool> {
         let action = "deleting the worker";
-        let Some((worker_id, _)) = self
-            .client
-            .find_worker_by_name(None, Arc::new(HashMap::new()), name)
-            .await
-            .map_err(|e| remote_error(self.server, action, format!("{e:#}")))?
-        else {
+        let Some((worker_id, _)) = self.find_worker(name).await? else {
             return Ok(false);
         };
         Ok(self
@@ -608,6 +616,51 @@ impl Connection<'_> {
             .map_err(|s| self.failed(action, &s))?
             .into_inner()
             .is_success)
+    }
+
+    /// The worker of that name with its id, when the server has one.
+    pub(crate) async fn find_worker(&self, name: &str) -> Result<Option<(WorkerId, WorkerData)>> {
+        self.client
+            .find_worker_by_name(None, Arc::new(HashMap::new()), name)
+            .await
+            .map_err(|e| remote_error(&self.server, "looking up the worker", format!("{e:#}")))
+    }
+
+    /// The runner a worker of this server names: runner ids are this server's own.
+    pub(crate) async fn find_runner(&self, id: RunnerId) -> Result<Option<RunnerData>> {
+        Ok(self
+            .client
+            .jobworkerp_client
+            .runner_client()
+            .await
+            .find(id)
+            .await
+            .map_err(|s| self.failed("looking up the runner", &s))?
+            .into_inner()
+            .data
+            .and_then(|runner| runner.data))
+    }
+
+    /// The runner of that name with this server's id for it.
+    pub(crate) async fn find_runner_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<(RunnerId, RunnerData)>> {
+        Ok(self
+            .client
+            .find_runner_by_name(None, Arc::new(HashMap::new()), name)
+            .await
+            .map_err(|e| remote_error(&self.server, "looking up the runner", format!("{e:#}")))?
+            .and_then(|runner| Some((runner.id?, runner.data?))))
+    }
+
+    /// Creates or updates the worker of `data`'s name with `data` as it is.
+    pub(crate) async fn upsert_worker_data(&self, data: &WorkerData) -> Result<()> {
+        self.client
+            .upsert_worker(None, Arc::new(HashMap::new()), data)
+            .await
+            .map(|_| ())
+            .map_err(|e| remote_error(&self.server, "writing the worker", format!("{e:#}")))
     }
 }
 
@@ -773,6 +826,6 @@ mod tests {
 
     #[test]
     fn plain_text_output_is_kept_as_a_string() {
-        assert_eq!(parse_output("hello"), Value::String("hello".to_string()));
+        assert_eq!(json_or_text("hello"), Value::String("hello".to_string()));
     }
 }

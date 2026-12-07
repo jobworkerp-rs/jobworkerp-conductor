@@ -5,4 +5,5 @@ pub mod execution_status;
 pub mod jobworkerp_server;
 pub mod node_registration;
 pub mod slack_event_handler;
+pub mod target_readiness;
 pub mod worker_result_handler;

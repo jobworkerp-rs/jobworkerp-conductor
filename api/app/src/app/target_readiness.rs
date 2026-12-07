@@ -1,0 +1,747 @@
+//! Whether an execution target can run on each jobworkerp server: the workers, runners and
+//! channels it needs, judged against what each server has. conductor judges it because it
+//! reaches every server; a browser reaches only those with a browser URL. The judgment is
+//! advisory and never blocks a firing.
+
+mod expression;
+mod fetch;
+pub mod model;
+mod requirements;
+mod settings;
+mod sync;
+mod workflow_deps;
+
+pub use fetch::MAX_DEFINITION_BYTES;
+pub use model::*;
+
+use crate::app::jobworkerp_server::{JobworkerpServerApp, JobworkerpServerAppImpl};
+use crate::app::server_operation::{
+    failed_precondition, invalid_argument, json_or_text, not_found, runtime_error, Connection,
+    OperableServer, WorkerInstanceInfo,
+};
+use anyhow::Result;
+use async_trait::async_trait;
+use fetch::{DefinitionFetcher, FetchLimits};
+use futures::future::join_all;
+use jobworkerp_client::client::wrapper::shape_args_for_workflow_runner;
+use proto::jobworkerp_conductor::data::JobworkerpServerId;
+use requirements::{
+    difference_issues, evaluate, state_of, ChannelFacts, ChannelName, Need, Requirement,
+    ServerFacts, WorkerFacts,
+};
+use serde_json::Value;
+use shared::validation::validate_cron_scheduler_servers;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use workflow_deps::{analyze, Analysis, Source, WORKFLOW_RUNNER};
+
+/// How long one server may take to answer each round of questions; a stopped host must not
+/// hold the whole check, which a person waits for while editing.
+const SERVER_LIMIT: Duration = Duration::from_secs(10);
+/// How long reading the workflow definition (and the workflows it runs) may take.
+const DEFINITION_LIMIT: Duration = Duration::from_secs(10);
+
+#[async_trait]
+pub trait TargetReadinessApp: Send + Sync + 'static {
+    async fn check_readiness(&self, request: CheckRequest) -> Result<ReadinessReport>;
+    /// One result per target server, in order. NOT_FOUND when the source lacks the worker.
+    async fn sync_worker(&self, request: SyncRequest) -> Result<Vec<SyncResult>>;
+}
+
+pub struct TargetReadinessAppImpl {
+    jobworkerp_server_app: Arc<JobworkerpServerAppImpl>,
+    fetcher: DefinitionFetcher,
+}
+
+impl TargetReadinessAppImpl {
+    pub fn new(jobworkerp_server_app: Arc<JobworkerpServerAppImpl>) -> Result<Self> {
+        Ok(Self {
+            jobworkerp_server_app,
+            fetcher: DefinitionFetcher::new(FetchLimits::default())?,
+        })
+    }
+
+    async fn locate(&self, id: JobworkerpServerId) -> Result<Located> {
+        let data = self
+            .jobworkerp_server_app
+            .find_jobworkerp_server(&id, None)
+            .await?
+            .and_then(|server| server.data);
+        Ok(match data {
+            Some(data) if data.enabled => Located::Server(OperableServer { id, data }),
+            Some(_) => Located::Disabled,
+            None => Located::Deleted,
+        })
+    }
+}
+
+enum Located {
+    Deleted,
+    Disabled,
+    Server(OperableServer),
+}
+
+/// What one reachable server answered.
+#[derive(Debug, Default)]
+struct Probe {
+    facts: ServerFacts,
+    channels: Vec<ChannelStat>,
+    active_instance_count: i32,
+}
+
+/// A server that answered, with its connection kept to ask about the definition's names.
+struct Answered {
+    connection: Connection,
+    probe: Probe,
+}
+
+enum Reach {
+    Deleted,
+    Disabled,
+    Unreachable(String),
+    Answered(Box<Answered>),
+}
+
+impl Reach {
+    fn answered(&self) -> Option<&Answered> {
+        match self {
+            Self::Answered(answered) => Some(answered),
+            _ => None,
+        }
+    }
+
+    fn worker(&self, name: &str) -> Option<&WorkerFacts> {
+        self.answered()?.probe.facts.workers.get(name)?.as_ref()
+    }
+}
+
+/// Every server asked, in order, with what it answered.
+type Asked = Vec<(JobworkerpServerId, Reach)>;
+
+fn reach_of(asked: &Asked, id: JobworkerpServerId) -> Option<&Reach> {
+    asked.iter().find(|(i, _)| *i == id).map(|(_, reach)| reach)
+}
+
+fn with_message(
+    server_id: JobworkerpServerId,
+    outcome: SyncOutcome,
+    message: impl Into<String>,
+) -> SyncResult {
+    SyncResult {
+        server_id,
+        outcome,
+        issues: Vec::new(),
+        message: Some(message.into()),
+    }
+}
+
+/// A target named twice would be written to by two concurrent syncs that both find it lacking
+/// the worker.
+fn check_sync_targets(request: &SyncRequest) -> Result<()> {
+    validate_cron_scheduler_servers(&request.target_server_ids).map_err(invalid_argument)?;
+    if request
+        .target_server_ids
+        .contains(&request.source_server_id)
+    {
+        return Err(invalid_argument(
+            "the source server cannot be a target".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The servers to ask, once each and in order: judged ones, then the reference, then the
+/// candidates only looked at for a missing worker.
+fn servers_to_ask(request: &CheckRequest) -> Vec<JobworkerpServerId> {
+    let mut seen = HashSet::new();
+    request
+        .server_ids
+        .iter()
+        .chain(request.reference_server_id.iter())
+        .chain(request.source_candidate_server_ids.iter())
+        .filter(|id| seen.insert(**id))
+        .copied()
+        .collect()
+}
+
+#[async_trait]
+impl TargetReadinessApp for TargetReadinessAppImpl {
+    async fn check_readiness(&self, request: CheckRequest) -> Result<ReadinessReport> {
+        if request.server_ids.is_empty() {
+            return Err(invalid_argument(
+                "at least one server is required".to_string(),
+            ));
+        }
+        let target_worker = match &request.target {
+            CheckTarget::Worker { name } => Some(name.as_str()),
+            _ => None,
+        };
+
+        // A workflow target's definition does not depend on the servers: read it meanwhile.
+        let early_definition = match target_worker {
+            None => target_definition(&request, None),
+            Some(_) => None,
+        };
+        // Round 1: channels and the target worker.
+        let round_one = join_all(servers_to_ask(&request).into_iter().map(|id| async move {
+            let reach = match self.locate(id).await {
+                Ok(Located::Deleted) => Reach::Deleted,
+                Ok(Located::Disabled) => Reach::Disabled,
+                Ok(Located::Server(server)) => {
+                    match within_limit(probe_base(&server, target_worker)).await {
+                        Ok((connection, probe)) => {
+                            Reach::Answered(Box::new(Answered { connection, probe }))
+                        }
+                        Err(error) => Reach::Unreachable(error),
+                    }
+                }
+                Err(e) => Reach::Unreachable(format!("{e:#}")),
+            };
+            (id, reach)
+        }));
+        let (mut asked, early_analysis): (Asked, Option<Analysis>) =
+            tokio::join!(round_one, async {
+                match early_definition {
+                    Some(definition) => Some(self.read_definition(definition).await),
+                    None => None,
+                }
+            });
+
+        let reference = choose_reference(&request, &asked, target_worker);
+        let reference_worker = reference
+            .zip(target_worker)
+            .and_then(|(id, name)| reach_of(&asked, id)?.worker(name).cloned());
+
+        let mut requirements = target_requirements(&request.target);
+        let mut analysis = match early_analysis {
+            Some(analysis) => analysis,
+            None => match target_definition(&request, reference_worker.as_ref()) {
+                Some(definition) => self.read_definition(definition).await,
+                None => Analysis::default(),
+            },
+        };
+        requirements.append(&mut analysis.requirements);
+
+        // Round 2: the workers and runners the definition uses.
+        let workers: Vec<String> = unique(requirements.iter().filter_map(|r| match &r.need {
+            Need::Worker(name) if Some(name.as_str()) != target_worker => Some(name.clone()),
+            _ => None,
+        }));
+        let runners: Vec<String> = unique(requirements.iter().filter_map(|r| match &r.need {
+            Need::Runner(name) => Some(name.clone()),
+            _ => None,
+        }));
+        if !workers.is_empty() || !runners.is_empty() {
+            let answers = join_all(asked.iter().map(|(_, reach)| {
+                let (workers, runners) = (&workers, &runners);
+                async move {
+                    let answered = reach.answered()?;
+                    Some(within_limit(probe_names(&answered.connection, workers, runners)).await)
+                }
+            }))
+            .await;
+            for ((_, reach), answer) in asked.iter_mut().zip(answers) {
+                match (reach, answer) {
+                    (Reach::Answered(answered), Some(Ok((w, r)))) => {
+                        answered.probe.facts.workers.extend(w);
+                        answered.probe.facts.runners.extend(r);
+                    }
+                    (reach @ Reach::Answered(_), Some(Err(e))) => *reach = Reach::Unreachable(e),
+                    _ => {}
+                }
+            }
+        }
+
+        let judging = Judging {
+            requirements: &requirements,
+            target_worker,
+            reference,
+            reference_worker: reference_worker.as_ref(),
+            asked: &asked,
+            // Digests are keyed per response, so they cannot be compared across responses.
+            digest_key: rand::random(),
+        };
+        let unrequested_reference = reference.filter(|id| !request.server_ids.contains(id));
+        let servers = request
+            .server_ids
+            .iter()
+            .map(|id| (*id, true))
+            .chain(unrequested_reference.map(|id| (id, false)))
+            .map(|(id, requested)| judging.judge(id, requested))
+            .collect();
+
+        Ok(ReadinessReport {
+            servers,
+            unresolved: analysis.unresolved,
+            notices: analysis.notices,
+            reference_server_id: reference,
+        })
+    }
+
+    async fn sync_worker(&self, request: SyncRequest) -> Result<Vec<SyncResult>> {
+        check_sync_targets(&request)?;
+        let source_server = match self.locate(request.source_server_id).await? {
+            Located::Server(server) => server,
+            Located::Disabled => {
+                return Err(failed_precondition(
+                    "the source server is disabled".to_string(),
+                ))
+            }
+            Located::Deleted => {
+                return Err(not_found("the source server is not registered".to_string()))
+            }
+        };
+        let source = within_limit(async {
+            let connection = source_server.connect().await?;
+            worker_facts(&connection, &request.worker_name).await
+        })
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(|| {
+            not_found(format!(
+                "the source server has no worker '{}'",
+                request.worker_name
+            ))
+        })?;
+        if source.runner_name.is_empty() {
+            return Err(failed_precondition(
+                "the runner of the source worker cannot be found".to_string(),
+            ));
+        }
+        let results = if source.data.periodic_interval > 0 {
+            // Registering it would start its periodic jobs on the target at once.
+            request
+                .target_server_ids
+                .iter()
+                .map(|id| {
+                    with_message(*id, SyncOutcome::Refused, "periodic workers are not copied")
+                })
+                .collect()
+        } else {
+            join_all(
+                request
+                    .target_server_ids
+                    .iter()
+                    .map(|id| self.sync_one(*id, &source, &request)),
+            )
+            .await
+        };
+        for result in &results {
+            tracing::info!(
+                worker = %request.worker_name,
+                source = request.source_server_id.value,
+                target = result.server_id.value,
+                outcome = ?result.outcome,
+                "synced a worker from one jobworkerp server to another"
+            );
+        }
+        Ok(results)
+    }
+}
+
+impl TargetReadinessAppImpl {
+    async fn read_definition(&self, (source, input): (Source, Option<Value>)) -> Analysis {
+        tokio::time::timeout(DEFINITION_LIMIT, analyze(source, input, &self.fetcher))
+            .await
+            .unwrap_or_else(|_| Analysis {
+                notices: vec![TargetNotice {
+                    code: NoticeCode::DefinitionUnavailable,
+                    detail: Some("reading the definition took too long".to_string()),
+                }],
+                ..Default::default()
+            })
+    }
+
+    async fn sync_one(
+        &self,
+        target: JobworkerpServerId,
+        source: &WorkerFacts,
+        request: &SyncRequest,
+    ) -> SyncResult {
+        let server = match self.locate(target).await {
+            Ok(Located::Server(server)) => server,
+            Ok(Located::Disabled) => {
+                return with_message(target, SyncOutcome::Refused, "the server is disabled")
+            }
+            Ok(Located::Deleted) => {
+                return with_message(target, SyncOutcome::Refused, "the server is not registered")
+            }
+            Err(e) => return with_message(target, SyncOutcome::Failed, format!("{e:#}")),
+        };
+        let written = within_limit(async {
+            let connection = server.connect().await?;
+            let (runner, (active, all), existing) = tokio::try_join!(
+                connection.find_runner_by_name(&source.runner_name),
+                connection.active_and_all_instances(),
+                worker_facts(&connection, &request.worker_name),
+            )?;
+            let decision = sync::decide(
+                source,
+                runner.as_ref().map(|(_, data)| data),
+                &channel_facts(&active, &all),
+                existing.as_ref(),
+                request.accept_settings_schema_difference,
+                request.allow_runner_change,
+            );
+            if let (sync::Decision::Write { .. }, Some((runner_id, _))) = (&decision, &runner) {
+                let mut data = source.data.clone();
+                data.runner_id = Some(*runner_id);
+                connection.upsert_worker_data(&data).await?;
+            }
+            Ok(decision)
+        })
+        .await;
+        match written {
+            Ok(decision) => {
+                let (outcome, issues) = decision.into_parts();
+                SyncResult {
+                    server_id: target,
+                    outcome,
+                    issues,
+                    message: None,
+                }
+            }
+            Err(error) => with_message(target, SyncOutcome::Failed, error),
+        }
+    }
+}
+
+fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names.filter(|n| seen.insert(n.clone())).collect()
+}
+
+/// One round of questions to a server, bounded by [`SERVER_LIMIT`]; the error says why.
+async fn within_limit<T>(
+    question: impl std::future::Future<Output = Result<T>>,
+) -> std::result::Result<T, String> {
+    match tokio::time::timeout(SERVER_LIMIT, question).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err(format!(
+            "no answer within {} seconds",
+            SERVER_LIMIT.as_secs()
+        )),
+    }
+}
+
+type NamedAnswers = (HashMap<String, Option<WorkerFacts>>, HashMap<String, bool>);
+
+/// The reference is the requested one, else the first judged server that has the worker.
+fn choose_reference(
+    request: &CheckRequest,
+    asked: &Asked,
+    target_worker: Option<&str>,
+) -> Option<JobworkerpServerId> {
+    let worker = target_worker?;
+    if let Some(id) = request.reference_server_id {
+        return Some(id);
+    }
+    request
+        .server_ids
+        .iter()
+        .copied()
+        .find(|id| reach_of(asked, *id).is_some_and(|reach| reach.worker(worker).is_some()))
+}
+
+/// What the target itself needs, whatever its definition uses.
+fn target_requirements(target: &CheckTarget) -> Vec<Requirement> {
+    match target {
+        CheckTarget::Worker { name } => vec![Requirement::new(
+            Need::Worker(name.clone()),
+            IssueOrigin::Target,
+            None,
+        )],
+        CheckTarget::WorkflowUrl { channel, .. } | CheckTarget::InlineWorkflow { channel, .. } => {
+            vec![
+                Requirement::new(
+                    Need::Runner(WORKFLOW_RUNNER.to_string()),
+                    IssueOrigin::Target,
+                    None,
+                ),
+                Requirement::new(
+                    Need::Channel(ChannelName::of(channel.as_deref())),
+                    IssueOrigin::TargetChannel,
+                    None,
+                ),
+            ]
+        }
+    }
+}
+
+/// The definition the target runs, with its `$workflow.input`: a worker's only when it is a
+/// WORKFLOW worker, as the reference server defines it.
+fn target_definition(
+    request: &CheckRequest,
+    reference_worker: Option<&WorkerFacts>,
+) -> Option<(Source, Option<Value>)> {
+    let args = request.args.as_deref().map(json_or_text);
+    match &request.target {
+        CheckTarget::Worker { name } => reference_worker
+            .filter(|worker| worker.runner_name == WORKFLOW_RUNNER)
+            .and_then(|worker| workflow_worker_definition(name, worker, args)),
+        CheckTarget::WorkflowUrl { url, .. } => Some((Source::Url(url.clone()), args)),
+        CheckTarget::InlineWorkflow { definition, .. } => {
+            Some((Source::Text(definition.clone()), args))
+        }
+    }
+}
+
+/// A WORKFLOW worker runs the definition its args name, else its settings'; its input is what
+/// the enqueue path makes of the args.
+fn workflow_worker_definition(
+    name: &str,
+    worker: &WorkerFacts,
+    args: Option<Value>,
+) -> Option<(Source, Option<Value>)> {
+    let shaped = args.and_then(|args| shape_args_for_workflow_runner(true, name, args).ok());
+    let field = |holder: &Value, names: [&str; 2]| {
+        names
+            .iter()
+            .find_map(|n| holder.get(*n).and_then(Value::as_str).map(str::to_string))
+    };
+    let source_in = |holder: &Value| {
+        field(holder, ["workflowData", "workflow_data"])
+            .map(Source::Text)
+            .or_else(|| field(holder, ["workflowUrl", "workflow_url"]).map(Source::Url))
+    };
+    let source = shaped
+        .as_ref()
+        .and_then(source_in)
+        .or_else(|| worker.settings_json.as_ref().and_then(source_in))?;
+    let input = shaped
+        .as_ref()
+        .and_then(|shaped| shaped.get("input"))
+        .and_then(Value::as_str)
+        .map(json_or_text);
+    Some((source, input))
+}
+
+async fn probe_base(
+    server: &OperableServer,
+    target_worker: Option<&str>,
+) -> Result<(Connection, Probe)> {
+    let connection = server.connect().await?;
+    let ((active, all), worker) = tokio::try_join!(connection.active_and_all_instances(), async {
+        match target_worker {
+            Some(name) => worker_facts(&connection, name).await.map(Some),
+            None => Ok(None),
+        }
+    })?;
+    let mut probe = Probe {
+        facts: ServerFacts {
+            channels: channel_facts(&active, &all),
+            ..Default::default()
+        },
+        channels: channel_stats(&active, &all),
+        active_instance_count: active.len() as i32,
+    };
+    if let (Some(name), Some(worker)) = (target_worker, worker) {
+        probe.facts.workers.insert(name.to_string(), worker);
+    }
+    Ok((connection, probe))
+}
+
+/// Looks the names up at once. Only the existence and the channel of these workers matter, so
+/// their runners are not read. A name whose lookup fails is left out, so it is not judged on
+/// this server, rather than taking the whole server for unreachable.
+async fn probe_names(
+    connection: &Connection,
+    workers: &[String],
+    runners: &[String],
+) -> Result<NamedAnswers> {
+    let (found_workers, found_runners) = tokio::join!(
+        join_all(workers.iter().map(|name| async move {
+            connection.find_worker(name).await.map(|found| {
+                let facts = found.map(|(_, data)| WorkerFacts {
+                    data,
+                    runner_name: String::new(),
+                    settings_schema: String::new(),
+                    settings_json: None,
+                });
+                (name.clone(), facts)
+            })
+        })),
+        join_all(runners.iter().map(|name| async move {
+            connection
+                .find_runner_by_name(name)
+                .await
+                .map(|runner| (name.clone(), runner.is_some()))
+        })),
+    );
+    Ok((
+        answered(found_workers).collect(),
+        answered(found_runners).collect(),
+    ))
+}
+
+/// The answers that came; failed lookups are logged and left out.
+fn answered<T>(answers: Vec<Result<T>>) -> impl Iterator<Item = T> {
+    answers.into_iter().filter_map(|answer| {
+        answer
+            .inspect_err(|e| tracing::debug!("readiness lookup failed: {e:#}"))
+            .ok()
+    })
+}
+
+async fn worker_facts(connection: &Connection, name: &str) -> Result<Option<WorkerFacts>> {
+    let Some((_, data)) = connection.find_worker(name).await? else {
+        return Ok(None);
+    };
+    let runner = match data.runner_id {
+        Some(id) => connection.find_runner(id).await?,
+        None => None,
+    };
+    let (runner_name, settings_schema, settings_json) = match &runner {
+        Some(runner) => (
+            runner.name.clone(),
+            runner.runner_settings_proto.clone(),
+            settings::decode_settings(runner, &data.runner_settings),
+        ),
+        None => (String::new(), String::new(), None),
+    };
+    Ok(Some(WorkerFacts {
+        data,
+        runner_name,
+        settings_schema,
+        settings_json,
+    }))
+}
+
+fn instance_channels(instances: &[WorkerInstanceInfo]) -> HashSet<ChannelName> {
+    instances
+        .iter()
+        .flat_map(|i| i.channels.iter())
+        .map(|c| ChannelName::of(Some(&c.name)))
+        .collect()
+}
+
+fn channel_facts(active: &[WorkerInstanceInfo], all: &[WorkerInstanceInfo]) -> ChannelFacts {
+    let active_names = instance_channels(active);
+    let inactive = instance_channels(all)
+        .into_iter()
+        .filter(|c| !active_names.contains(c))
+        .collect();
+    ChannelFacts {
+        reported: !all.is_empty() || !active.is_empty(),
+        active: active_names,
+        inactive,
+    }
+}
+
+fn channel_stats(active: &[WorkerInstanceInfo], all: &[WorkerInstanceInfo]) -> Vec<ChannelStat> {
+    let mut stats: BTreeMap<ChannelName, (u32, i32)> = BTreeMap::new();
+    for instance in active {
+        for channel in &instance.channels {
+            let entry = stats
+                .entry(ChannelName::of(Some(&channel.name)))
+                .or_default();
+            entry.0 += channel.concurrency;
+            entry.1 += 1;
+        }
+    }
+    for channel in all.iter().flat_map(|i| i.channels.iter()) {
+        stats
+            .entry(ChannelName::of(Some(&channel.name)))
+            .or_default();
+    }
+    stats
+        .into_iter()
+        .map(|(name, (concurrency, active_instances))| ChannelStat {
+            is_default: name == ChannelName::Default,
+            name: name.into_name().unwrap_or_default(),
+            concurrency,
+            active_instances,
+        })
+        .collect()
+}
+
+/// What every server is judged against.
+struct Judging<'a> {
+    requirements: &'a [Requirement],
+    target_worker: Option<&'a str>,
+    reference: Option<JobworkerpServerId>,
+    reference_worker: Option<&'a WorkerFacts>,
+    asked: &'a Asked,
+    digest_key: [u8; 32],
+}
+
+impl Judging<'_> {
+    fn judge(&self, id: JobworkerpServerId, requested: bool) -> ServerReadiness {
+        let bare = |state, error| ServerReadiness {
+            server_id: id,
+            requested,
+            state,
+            issues: Vec::new(),
+            channels: Vec::new(),
+            active_instance_count: 0,
+            worker: None,
+            error,
+        };
+        let (reach, probe) = match reach_of(self.asked, id) {
+            Some(reach @ Reach::Answered(answered)) => (reach, &answered.probe),
+            Some(Reach::Deleted) | None => return bare(ReadinessState::Deleted, None),
+            Some(Reach::Disabled) => return bare(ReadinessState::Disabled, None),
+            Some(Reach::Unreachable(error)) => {
+                return bare(ReadinessState::Unreachable, Some(error.clone()))
+            }
+        };
+        let mut issues = evaluate(self.requirements, &probe.facts);
+        let own_worker = self.target_worker.and_then(|name| reach.worker(name));
+        let reference_worker = self.reference_worker.filter(|_| Some(id) != self.reference);
+        if let (Some(reference), Some(own)) = (reference_worker, own_worker) {
+            issues.extend(difference_issues(reference, own));
+        }
+        for issue in issues
+            .iter_mut()
+            .filter(|i| i.code == IssueCode::WorkerMissing)
+        {
+            issue.available_on = self
+                .asked
+                .iter()
+                .filter(|(_, reach)| reach.worker(&issue.subject).is_some())
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        ServerReadiness {
+            server_id: id,
+            requested,
+            state: state_of(&issues),
+            issues,
+            channels: probe.channels.clone(),
+            active_instance_count: probe.active_instance_count,
+            worker: own_worker.map(|worker| settings::summary(worker, &self.digest_key)),
+            error: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sync_request(source: i64, targets: &[i64]) -> SyncRequest {
+        SyncRequest {
+            worker_name: "w".to_string(),
+            source_server_id: JobworkerpServerId { value: source },
+            target_server_ids: targets
+                .iter()
+                .map(|value| JobworkerpServerId { value: *value })
+                .collect(),
+            accept_settings_schema_difference: false,
+            allow_runner_change: false,
+        }
+    }
+
+    #[test]
+    fn sync_targets_are_distinct_servers_other_than_the_source() {
+        assert!(check_sync_targets(&sync_request(1, &[2, 3])).is_ok());
+        for targets in [&[][..], &[2, 2], &[2, 1]] {
+            assert!(
+                check_sync_targets(&sync_request(1, targets)).is_err(),
+                "{targets:?}"
+            );
+        }
+    }
+}

@@ -21,6 +21,8 @@ pub mod jobworkerp_conductor {
         pub type ExecutionSourceType = data::ExecutionSourceType;
         pub type ResolvedExecutionStatus = data::ResolvedExecutionStatus;
         pub type ExecutionStatusSource = data::ExecutionStatusSource;
+        pub type WorkerExecution = data::WorkerExecution;
+        pub type WorkflowExecution = data::WorkflowExecution;
     }
     pub mod service {
         tonic::include_proto!("jobworkerp_conductor.service");

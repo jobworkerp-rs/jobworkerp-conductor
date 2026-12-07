@@ -5,15 +5,19 @@ use crate::app::server_operation::model::FunctionKind;
 use anyhow::anyhow;
 use infra::error::UiEventHandlerError;
 
-pub(super) fn not_found(message: String) -> anyhow::Error {
+pub(crate) fn not_found(message: String) -> anyhow::Error {
     anyhow!(UiEventHandlerError::NotFound(message))
 }
 
-pub(super) fn failed_precondition(message: String) -> anyhow::Error {
+pub(crate) fn invalid_argument(message: String) -> anyhow::Error {
+    anyhow!(UiEventHandlerError::InvalidArgument(message))
+}
+
+pub(crate) fn failed_precondition(message: String) -> anyhow::Error {
     anyhow!(UiEventHandlerError::FailedPrecondition(message))
 }
 
-pub(super) fn runtime_error(message: String) -> anyhow::Error {
+pub(crate) fn runtime_error(message: String) -> anyhow::Error {
     anyhow!(UiEventHandlerError::RuntimeError(message))
 }
 

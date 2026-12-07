@@ -269,6 +269,20 @@ A schedule runs on several jobworkerp servers:
 - Changes to a server (address, enabled) apply from the next firing; no restart
   is needed.
 - A `worker` target must exist on every listed server.
+- `TargetReadinessService.CheckReadiness` tells, before saving, whether a target
+  can run on each server: a missing worker, runner or channel (also those the
+  workflow definition uses, when their names do not depend on run-time values),
+  and a worker defined differently from the reference server. Differences are
+  warnings only, since a host may deliberately set a value of its own. The check
+  never blocks a firing; runner settings are not returned, only digests that
+  match within one response.
+- `TargetReadinessService.SyncWorker` registers a server's worker on other
+  servers, or aligns theirs with it, matching the runner by name. The runner
+  settings are copied whole, so values a host keeps on purpose are overwritten
+  too. It refuses a target that lacks the worker's channel, a same-named worker
+  on another runner (unless `allow_runner_change`), a runner whose settings
+  schema differs (unless `accept_settings_schema_difference`), and periodic
+  workers.
 - An enqueue must be answered within 5 seconds, so a server that does not answer
   fails alone. A slow server may still queue the job after the limit, while the
   record says the enqueue failed. A firing still waits for its jobs to finish

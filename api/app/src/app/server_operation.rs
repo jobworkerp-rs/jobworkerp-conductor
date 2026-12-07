@@ -8,11 +8,15 @@ mod model;
 mod remote;
 
 pub use error::error_message;
+pub(crate) use error::{failed_precondition, invalid_argument, not_found, runtime_error};
 pub use model::{
     ChannelInfo, ExecuteRequest, ExecuteTarget, ExecutionReport, ExecutionState, FunctionDetail,
     FunctionKind, FunctionSummary, HostInfo, HostStatus, HostsSummary, InstanceChannel,
     MethodDetail, NodeSummary, ServerDetail, ServerSummary, ServerWorkerResult, StaleInstances,
     UpsertWorkerRequest, WorkerInstanceInfo, DEFAULT_WAIT_TIMEOUT_SEC,
+};
+pub(crate) use remote::{
+    is_default_channel, json_or_text, Connection, OperableServer, DEFAULT_CHANNEL_LABEL,
 };
 
 use crate::app::execution_status::{ExecutionStatusApp, ExecutionStatusAppImpl};
@@ -20,7 +24,6 @@ use crate::app::node_registration::NodeRegistrationApp;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use command_utils::util::datetime::now_millis;
-use error::{failed_precondition, not_found};
 use futures::future::join_all;
 use infra::infra::jobworkerp_server::rdb::{
     JobworkerpServerRepository, JobworkerpServerRepositoryImpl, UseJobworkerpServerRepository,
@@ -28,7 +31,6 @@ use infra::infra::jobworkerp_server::rdb::{
 use proto::jobworkerp_conductor::data::{
     ExecutionRef, ExecutionRefId, ExecutionSourceType, JobworkerpServer, JobworkerpServerId,
 };
-use remote::OperableServer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};

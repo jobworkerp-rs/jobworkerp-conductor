@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "../../proto/protobuf/jobworkerp_conductor/service/slack_event_handler.proto",
                 "../../proto/protobuf/jobworkerp_conductor/service/config_management.proto",
                 "../../proto/protobuf/jobworkerp_conductor/service/execution_status.proto",
+                "../../proto/protobuf/jobworkerp_conductor/service/target_readiness.proto",
             ],
             &["../../proto/protobuf/"],
         )
