@@ -1,0 +1,16 @@
+[package]
+name = "plugin_runner_conductor_install_test_v2"
+description = "Plugin install e2e test plugin (v2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# One source for both versions (see its doc).
+path = "../src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+jobworkerp-plugin-abi = { workspace = true }
+async-trait = { workspace = true }

@@ -10,6 +10,7 @@ use super::model::{
     WorkerInstanceInfo, DEFAULT_WAIT_TIMEOUT_SEC,
 };
 use crate::app::execution_status::{connect_server, StoredResult};
+use crate::app::jobworkerp_server::{JobworkerpServerApp, JobworkerpServerAppImpl};
 use anyhow::{anyhow, Context, Result};
 use infra::error::UiEventHandlerError;
 use jobworkerp_client::client::helper::UseJobworkerpClientHelper;
@@ -33,6 +34,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod plugin;
+
 /// How long a server may take to answer the reachability probe of the server
 /// list. Kept short so one dead host does not stall the whole list.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -53,7 +56,7 @@ pub(crate) fn is_default_channel(name: &str) -> bool {
 
 /// jobworkerp names the default channel differently from one API to another;
 /// callers see one label for it.
-fn display_channel(name: String) -> String {
+pub(crate) fn display_channel(name: String) -> String {
     if is_default_channel(&name) {
         DEFAULT_CHANNEL_LABEL.to_string()
     } else {
@@ -215,6 +218,7 @@ impl CallOutcome {
 }
 
 /// A registered, enabled server and the client to reach it.
+#[derive(Clone)]
 pub(crate) struct OperableServer {
     pub(crate) id: JobworkerpServerId,
     pub(crate) data: JobworkerpServerData,
@@ -281,6 +285,29 @@ pub(super) async fn probe(data: JobworkerpServerData) -> ServerSummary {
         }
     }
     summary
+}
+
+/// Where a server named by its id stands.
+pub(crate) enum Located {
+    Deleted,
+    /// Disabled in conductor: never reached.
+    Disabled,
+    Server(OperableServer),
+}
+
+pub(crate) async fn locate(
+    servers: &JobworkerpServerAppImpl,
+    id: JobworkerpServerId,
+) -> Result<Located> {
+    let data = servers
+        .find_jobworkerp_server(&id, None)
+        .await?
+        .and_then(|server| server.data);
+    Ok(match data {
+        Some(data) if data.enabled => Located::Server(OperableServer { id, data }),
+        Some(_) => Located::Disabled,
+        None => Located::Deleted,
+    })
 }
 
 /// An open connection to one server. Its methods name the server in their

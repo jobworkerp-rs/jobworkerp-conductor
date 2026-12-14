@@ -95,6 +95,10 @@ pub async fn setup() -> Harness {
 }
 
 impl Harness {
+    pub fn pool(&self) -> &'static infra_utils::infra::rdb::RdbPool {
+        self.pool
+    }
+
     /// Registers a server on 127.0.0.1 and returns its id.
     pub async fn register(&self, name: &str, port: u16, enabled: bool) -> i64 {
         let id: JobworkerpServerId = self

@@ -4,6 +4,8 @@ use dotenvy::dotenv;
 // start front_server
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Before any TLS client picks a provider.
+    jobworkerp_client::tls::install_default_crypto_provider();
     dotenv().ok();
 
     command_utils::util::tracing::tracing_init_test(tracing::Level::INFO);

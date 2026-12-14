@@ -5,11 +5,13 @@ use super::app::cron_scheduler::CronSchedulerAppImpl;
 use super::app::execution_status::ExecutionStatusAppImpl;
 use super::app::jobworkerp_server::JobworkerpServerAppImpl;
 use super::app::node_registration::{NodeRegistrationAppImpl, NodeRegistrationSettings};
+use super::app::plugin_install::{PluginInstallAppImpl, PluginInstallSettings};
 use super::app::server_operation::ServerOperationAppImpl;
 use super::app::slack_event_handler::SlackEventHandlerAppImpl;
 use super::app::source_resolver::CronSourceResolver;
 use super::app::target_readiness::TargetReadinessAppImpl;
 use super::app::worker_result_handler::WorkerResultHandlerAppImpl;
+use anyhow::Context;
 use infra::infra::module::RepositoryModule;
 use memory_utils::cache::stretto::{new_memory_cache, MemoryCacheConfig};
 use proto::jobworkerp_conductor::data::{
@@ -31,17 +33,20 @@ pub struct AppModule {
     pub server_operation_app: Arc<ServerOperationAppImpl>,
     pub node_registration_app: Arc<NodeRegistrationAppImpl>,
     pub target_readiness_app: Arc<TargetReadinessAppImpl>,
+    pub plugin_install_app: Arc<PluginInstallAppImpl>,
     /// Phase 4: NotificationServiceをDI原則に従ってAppModule内で管理
     pub notification_service: Arc<dyn ConfigChangeNotificationService>,
 }
 
 impl AppModule {
-    /// `node_registration` is read by the caller at start-up, so a bad
-    /// setting stops the process with an error rather than a panic here.
+    /// `node_registration` and `plugin_install` are read by the caller at
+    /// start-up, so a bad setting stops the process with an error rather than
+    /// a panic here.
     pub async fn new_by_env(
         repositories: RepositoryModule,
         node_registration: NodeRegistrationSettings,
-    ) -> Self {
+        plugin_install: PluginInstallSettings,
+    ) -> anyhow::Result<Self> {
         // TODO memory cache をinfraでも利用する場合はinfra層でモジュール化しておく
         let mc_config = envy::prefixed("MEMORY_CACHE_")
             .from_env::<MemoryCacheConfig>()
@@ -125,7 +130,17 @@ impl AppModule {
                 .expect("Failed to create the HTTP client of the readiness check"),
         );
 
-        AppModule {
+        // Reads servers through the server app, like the readiness check.
+        let plugin_install_app = Arc::new(
+            PluginInstallAppImpl::new(
+                jobworkerp_server_app.clone(),
+                repositories.plugin_install_repository,
+                &plugin_install,
+            )
+            .context("cannot prepare plugin installation (CONDUCTOR_PLUGIN_WORK_DIR)")?,
+        );
+
+        Ok(AppModule {
             worker_result_handler_app,
             jobworkerp_server_app,
             cron_scheduler_app,
@@ -135,7 +150,8 @@ impl AppModule {
             server_operation_app,
             node_registration_app,
             target_readiness_app,
+            plugin_install_app,
             notification_service,
-        }
+        })
     }
 }

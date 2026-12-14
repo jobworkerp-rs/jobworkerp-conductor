@@ -1,0 +1,171 @@
+syntax = "proto3";
+
+package jobworkerp_conductor.data;
+
+import "jobworkerp_conductor/data/jobworkerp_server.proto";
+
+// ---- The plugin registry as conductor reads it ----
+
+// Version of the plugin ABI (V2) a plugin version is built against.
+message PluginAbiVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+enum PluginAcceleratorType {
+  PLUGIN_ACCELERATOR_TYPE_UNSPECIFIED = 0;
+  PLUGIN_ACCELERATOR_TYPE_NVIDIA_CUDA = 1;
+}
+
+// The GPU a variant needs.
+message PluginAccelerator {
+  PluginAcceleratorType type = 1;
+  optional string min_compute_capability = 2;  // e.g. "8.9"
+  optional string min_driver_version = 3;      // e.g. "570"
+}
+
+// One build of a plugin version for one target.
+message PluginCatalogVariant {
+  // Unique within the version and target only.
+  string name = 1;
+  string target = 2;  // Rust target triple
+  optional PluginAccelerator accelerator = 3;
+  optional string min_macos = 4;
+  // The fields below are empty when unsupported is true. The file's URL is not given: only
+  // conductor fetches it, and a mirror's URL may hold a token.
+  string sha256 = 5;  // of the file as fetched (compressed)
+  uint64 size = 6;
+  string uncompressed_sha256 = 7;
+  uint64 uncompressed_size = 8;
+  // The variant has requirements this conductor does not know: it can be named but not
+  // installed.
+  bool unsupported = 9;
+}
+
+message PluginCatalogVersion {
+  string version = 1;
+  PluginAbiVersion abi = 2;
+  // Set when the version was withdrawn; such a version is never chosen by default.
+  optional string yanked_reason = 3;
+  repeated PluginCatalogVariant variants = 4;
+}
+
+message PluginCatalogEntry {
+  string id = 1;
+  string runner_name = 2;
+  optional string description = 3;
+  optional string repository = 4;
+  optional string license = 5;
+  // Newest first.
+  repeated PluginCatalogVersion versions = 6;
+}
+
+// ---- What is wanted on a server, and the operations that put it there ----
+
+// A plugin version and variant wanted on a server: written when an install is accepted,
+// removed when an uninstall is accepted, and kept when the operation fails.
+message ServerPlugin {
+  JobworkerpServerId server_id = 1;
+  string plugin_id = 2;
+  string version = 3;
+  string variant = 4;
+  int64 updated_at = 5;  // Unix time in milliseconds
+}
+
+message PluginOperationId { int64 value = 1; }
+
+enum PluginOperationAction {
+  PLUGIN_OPERATION_ACTION_UNSPECIFIED = 0;
+  PLUGIN_OPERATION_ACTION_INSTALL = 1;
+  PLUGIN_OPERATION_ACTION_UNINSTALL = 2;
+}
+
+enum PluginOperationStatus {
+  PLUGIN_OPERATION_STATUS_UNSPECIFIED = 0;
+  // Waiting for a download slot.
+  PLUGIN_OPERATION_STATUS_PENDING = 1;
+  PLUGIN_OPERATION_STATUS_RUNNING = 2;
+  PLUGIN_OPERATION_STATUS_SUCCEEDED = 3;
+  PLUGIN_OPERATION_STATUS_FAILED = 4;
+  // The conductor process carrying it out stopped. jobworkerp may still have finished it.
+  PLUGIN_OPERATION_STATUS_INTERRUPTED = 5;
+}
+
+enum PluginOperationPhase {
+  PLUGIN_OPERATION_PHASE_UNSPECIFIED = 0;
+  // Fetching the file, checking its SHA-256 and decompressing it.
+  PLUGIN_OPERATION_PHASE_FETCHING = 1;
+  PLUGIN_OPERATION_PHASE_TRANSFERRING = 2;
+  // jobworkerp is loading and registering the plugin (or removing it).
+  PLUGIN_OPERATION_PHASE_REGISTERING = 3;
+}
+
+enum PluginOperationSource {
+  PLUGIN_OPERATION_SOURCE_UNSPECIFIED = 0;
+  PLUGIN_OPERATION_SOURCE_ADMIN_API = 1;
+  PLUGIN_OPERATION_SOURCE_AGENT = 2;
+}
+
+message PluginOperationData {
+  JobworkerpServerId server_id = 1;
+  string plugin_id = 2;
+  PluginOperationAction action = 3;
+  // The version and variant installed; unset for an uninstall.
+  optional string version = 4;
+  optional string variant = 5;
+  PluginOperationStatus status = 6;
+  // The step a RUNNING operation is at, or the one a failed operation stopped at.
+  optional PluginOperationPhase phase = 7;
+  // Bytes sent to jobworkerp so far, of bytes_total.
+  uint64 bytes_done = 8;
+  optional uint64 bytes_total = 9;
+  PluginOperationSource source = 10;
+  // SHA-256 of the file sent (uncompressed).
+  optional string sha256 = 11;
+  // The version jobworkerp had before an install replaced it.
+  optional string previous_version = 12;
+  // The runner jobworkerp installed or removed.
+  optional int64 runner_id = 13;
+  // Why it failed: a jobworkerp reason (e.g. IN_USE, LOAD_FAILED) or one of conductor's
+  // (e.g. FETCH_FAILED, SHA256_MISMATCH, TIMEOUT, UNREACHABLE).
+  optional string error_code = 14;
+  // Details of the failure as JSON, e.g. the workers using a runner for IN_USE.
+  optional string error_details = 15;
+  optional string error = 16;
+  // The call was cut off without an answer, so jobworkerp may have carried it out anyway.
+  bool outcome_uncertain = 17;
+  int64 created_at = 18;  // Unix time in milliseconds
+  int64 updated_at = 19;
+  optional int64 finished_at = 20;
+}
+
+message PluginOperation {
+  PluginOperationId id = 1;
+  PluginOperationData data = 2;
+}
+
+// ---- What a server has ----
+
+enum ServerInstalledPluginState {
+  // A state this conductor does not know.
+  SERVER_INSTALLED_PLUGIN_STATE_UNSPECIFIED = 0;
+  SERVER_INSTALLED_PLUGIN_STATE_LOADED = 1;
+  SERVER_INSTALLED_PLUGIN_STATE_NOT_LOADED = 2;
+  // The runner name is loaded from another file.
+  SERVER_INSTALLED_PLUGIN_STATE_LOADED_FROM_OTHER_PATH = 3;
+  // Only files remain; no runner uses them.
+  SERVER_INSTALLED_PLUGIN_STATE_FILES_ONLY = 4;
+}
+
+// A plugin installed on a server through jobworkerp's PluginService.
+message ServerInstalledPlugin {
+  string plugin_id = 1;
+  // Empty for FILES_ONLY.
+  string runner_name = 2;
+  ServerInstalledPluginState state = 3;
+  // Unset when jobworkerp has no record of what it installed.
+  optional string version = 4;
+  optional string variant = 5;
+  optional string sha256 = 6;
+  optional int64 runner_id = 7;
+}

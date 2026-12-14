@@ -50,6 +50,9 @@ tracing-subscriber = { workspace = true, features = [
     "env-filter",
 ] }
 
+[dev-dependencies]
+# Builds the registry entries whose conversion the tests check.
+url = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

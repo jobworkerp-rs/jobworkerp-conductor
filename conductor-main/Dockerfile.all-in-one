@@ -23,7 +23,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 100 --gid nogroup --home-dir /home/conductor \
         --no-create-home --shell /usr/sbin/nologin conductor \
-    && mkdir -p /home/conductor/jobworkerp /home/conductor/plugins \
+    && mkdir -p /home/conductor/jobworkerp /home/conductor/plugins /home/conductor/installed-plugins \
     && chown -R conductor:daemon /home/conductor
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0

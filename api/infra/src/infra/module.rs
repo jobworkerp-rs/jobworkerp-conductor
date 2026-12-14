@@ -3,6 +3,7 @@ use super::cron_scheduler::rdb::CronSchedulerRepositoryImpl;
 use super::execution_ref::rdb::ExecutionRefRepositoryImpl;
 use super::jobworkerp_node::rdb::JobworkerpNodeRepositoryImpl;
 use super::jobworkerp_server::rdb::JobworkerpServerRepositoryImpl;
+use super::plugin_install::rdb::PluginInstallRepositoryImpl;
 use super::slack_event_handler::rdb::SlackEventHandlerRepositoryImpl;
 use super::worker_result_handler::rdb::WorkerResultHandlerRepositoryImpl;
 use super::IdGeneratorWrapper;
@@ -17,6 +18,7 @@ pub struct RepositoryModule {
     pub slack_event_handler_repository: SlackEventHandlerRepositoryImpl,
     pub config_management_repository: ConfigManagementRepositoryImpl,
     pub execution_ref_repository: ExecutionRefRepositoryImpl,
+    pub plugin_install_repository: PluginInstallRepositoryImpl,
 }
 
 impl RepositoryModule {
@@ -41,6 +43,7 @@ impl RepositoryModule {
             ),
             config_management_repository: ConfigManagementRepositoryImpl::new(pool),
             execution_ref_repository: ExecutionRefRepositoryImpl::new(id_generator.clone(), pool),
+            plugin_install_repository: PluginInstallRepositoryImpl::new(id_generator.clone(), pool),
         }
     }
 }

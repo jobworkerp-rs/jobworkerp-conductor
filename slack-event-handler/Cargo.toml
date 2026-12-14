@@ -16,8 +16,6 @@ jobworkerp-client = { path = "../modules/jobworkerp-client" }
 slack-morphism = { version = "2", features = ["hyper"] }
 # Workaround: slack-morphism 2.19.0 omits TLS feature for tokio-tungstenite
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
-# rustls CryptoProvider (required for rustls 0.23+)
-rustls = { version = "0.23", features = ["ring"] }
 
 # Core dependencies
 anyhow = { workspace = true }

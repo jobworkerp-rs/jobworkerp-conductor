@@ -6,22 +6,27 @@
 mod expression;
 mod fetch;
 pub mod model;
+mod named;
 mod requirements;
 mod settings;
 mod sync;
 mod workflow_deps;
 
-pub use fetch::MAX_DEFINITION_BYTES;
 pub use model::*;
+pub use named::{
+    NamedCheckRequest, NamedIssue, NamedReadinessReport, NamedServerReadiness, NamedSyncRequest,
+    NamedSyncResult,
+};
 
-use crate::app::jobworkerp_server::{JobworkerpServerApp, JobworkerpServerAppImpl};
+use crate::app::jobworkerp_server::JobworkerpServerAppImpl;
+use crate::app::server_names;
 use crate::app::server_operation::{
-    failed_precondition, invalid_argument, json_or_text, not_found, runtime_error, Connection,
-    OperableServer, WorkerInstanceInfo,
+    failed_precondition, invalid_argument, json_or_text, locate, not_found, runtime_error,
+    Connection, Located, OperableServer, WorkerInstanceInfo,
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use fetch::{DefinitionFetcher, FetchLimits};
+use fetch::{DefinitionFetcher, FetchLimits, MAX_DEFINITION_BYTES};
 use futures::future::join_all;
 use jobworkerp_client::client::wrapper::shape_args_for_workflow_runner;
 use proto::jobworkerp_conductor::data::JobworkerpServerId;
@@ -30,7 +35,9 @@ use requirements::{
     ServerFacts, WorkerFacts,
 };
 use serde_json::Value;
-use shared::validation::validate_cron_scheduler_servers;
+use shared::validation::{
+    validate_args, validate_cron_scheduler_servers, MAX_CRON_SCHEDULER_SERVERS,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,11 +54,22 @@ pub trait TargetReadinessApp: Send + Sync + 'static {
     async fn check_readiness(&self, request: CheckRequest) -> Result<ReadinessReport>;
     /// One result per target server, in order. NOT_FOUND when the source lacks the worker.
     async fn sync_worker(&self, request: SyncRequest) -> Result<Vec<SyncResult>>;
+    /// [`Self::check_readiness`] with servers named, for agents. NOT_FOUND for a name that is not
+    /// registered; a disabled server is judged as one. Definitions are fetched from public
+    /// addresses only: an agent is not trusted with the network conductor sits in.
+    async fn check_readiness_by_name(
+        &self,
+        request: NamedCheckRequest,
+    ) -> Result<NamedReadinessReport>;
+    /// [`Self::sync_worker`] with servers named. NOT_FOUND for a name that is not registered.
+    async fn sync_worker_by_name(&self, request: NamedSyncRequest) -> Result<Vec<NamedSyncResult>>;
 }
 
 pub struct TargetReadinessAppImpl {
     jobworkerp_server_app: Arc<JobworkerpServerAppImpl>,
     fetcher: DefinitionFetcher,
+    /// Kept apart, cache included, so a definition fetched for an admin is not given to an agent.
+    public_fetcher: DefinitionFetcher,
 }
 
 impl TargetReadinessAppImpl {
@@ -59,27 +77,13 @@ impl TargetReadinessAppImpl {
         Ok(Self {
             jobworkerp_server_app,
             fetcher: DefinitionFetcher::new(FetchLimits::default())?,
+            public_fetcher: DefinitionFetcher::public_only(FetchLimits::default())?,
         })
     }
 
     async fn locate(&self, id: JobworkerpServerId) -> Result<Located> {
-        let data = self
-            .jobworkerp_server_app
-            .find_jobworkerp_server(&id, None)
-            .await?
-            .and_then(|server| server.data);
-        Ok(match data {
-            Some(data) if data.enabled => Located::Server(OperableServer { id, data }),
-            Some(_) => Located::Disabled,
-            None => Located::Deleted,
-        })
+        locate(&self.jobworkerp_server_app, id).await
     }
-}
-
-enum Located {
-    Deleted,
-    Disabled,
-    Server(OperableServer),
 }
 
 /// What one reachable server answered.
@@ -136,9 +140,14 @@ fn with_message(
     }
 }
 
-/// A target named twice would be written to by two concurrent syncs that both find it lacking
-/// the worker.
-fn check_sync_targets(request: &SyncRequest) -> Result<()> {
+/// Every interface's requests go through these shape checks. A target named twice would be
+/// written to by two concurrent syncs that both find it lacking the worker.
+fn check_sync_shape(request: &SyncRequest) -> Result<()> {
+    if request.worker_name.trim().is_empty() {
+        return Err(invalid_argument(
+            "worker_name must not be empty".to_string(),
+        ));
+    }
     validate_cron_scheduler_servers(&request.target_server_ids).map_err(invalid_argument)?;
     if request
         .target_server_ids
@@ -149,6 +158,36 @@ fn check_sync_targets(request: &SyncRequest) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The servers are checked like a schedule's, and nothing may be large enough to make the check
+/// slow or heavy.
+fn check_request_shape(request: &CheckRequest) -> Result<()> {
+    let empty = |field: &str| Err(invalid_argument(format!("{field} must not be empty")));
+    match &request.target {
+        CheckTarget::Worker { name } if name.trim().is_empty() => return empty("worker_name"),
+        CheckTarget::WorkflowUrl { url, .. } if url.trim().is_empty() => {
+            return empty("workflow_url")
+        }
+        CheckTarget::InlineWorkflow { definition, .. } if definition.trim().is_empty() => {
+            return empty("definition")
+        }
+        CheckTarget::InlineWorkflow { definition, .. }
+            if definition.len() > MAX_DEFINITION_BYTES =>
+        {
+            return Err(invalid_argument(format!(
+                "definition must be at most {MAX_DEFINITION_BYTES} bytes"
+            )))
+        }
+        _ => {}
+    }
+    validate_cron_scheduler_servers(&request.server_ids).map_err(invalid_argument)?;
+    if request.source_candidate_server_ids.len() > MAX_CRON_SCHEDULER_SERVERS {
+        return Err(invalid_argument(format!(
+            "at most {MAX_CRON_SCHEDULER_SERVERS} source candidate servers can be specified"
+        )));
+    }
+    validate_args(&request.args).map_err(|e| invalid_argument(e.to_string()))
 }
 
 /// The servers to ask, once each and in order: judged ones, then the reference, then the
@@ -168,11 +207,94 @@ fn servers_to_ask(request: &CheckRequest) -> Vec<JobworkerpServerId> {
 #[async_trait]
 impl TargetReadinessApp for TargetReadinessAppImpl {
     async fn check_readiness(&self, request: CheckRequest) -> Result<ReadinessReport> {
-        if request.server_ids.is_empty() {
-            return Err(invalid_argument(
-                "at least one server is required".to_string(),
+        self.check(request, &self.fetcher).await
+    }
+
+    async fn sync_worker(&self, request: SyncRequest) -> Result<Vec<SyncResult>> {
+        check_sync_shape(&request)?;
+        let source_server = match self.locate(request.source_server_id).await? {
+            Located::Server(server) => server,
+            Located::Disabled => {
+                return Err(failed_precondition(
+                    "the source server is disabled".to_string(),
+                ))
+            }
+            Located::Deleted => {
+                return Err(not_found("the source server is not registered".to_string()))
+            }
+        };
+        let source = within_limit(async {
+            let connection = source_server.connect().await?;
+            worker_facts(&connection, &request.worker_name).await
+        })
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(|| {
+            not_found(format!(
+                "the source server has no worker '{}'",
+                request.worker_name
+            ))
+        })?;
+        if source.runner_name.is_empty() {
+            return Err(failed_precondition(
+                "the runner of the source worker cannot be found".to_string(),
             ));
         }
+        let results = if source.data.periodic_interval > 0 {
+            // Registering it would start its periodic jobs on the target at once.
+            request
+                .target_server_ids
+                .iter()
+                .map(|id| {
+                    with_message(*id, SyncOutcome::Refused, "periodic workers are not copied")
+                })
+                .collect()
+        } else {
+            join_all(
+                request
+                    .target_server_ids
+                    .iter()
+                    .map(|id| self.sync_one(*id, &source, &request)),
+            )
+            .await
+        };
+        for result in &results {
+            tracing::info!(
+                worker = %request.worker_name,
+                source = request.source_server_id.value,
+                target = result.server_id.value,
+                outcome = ?result.outcome,
+                "synced a worker from one jobworkerp server to another"
+            );
+        }
+        Ok(results)
+    }
+
+    async fn check_readiness_by_name(
+        &self,
+        request: NamedCheckRequest,
+    ) -> Result<NamedReadinessReport> {
+        let target = request.target()?;
+        let names = server_names::resolve(&self.jobworkerp_server_app, request.names()?).await?;
+        let request = request.into_request(target, &names)?;
+        let report = self.check(request, &self.public_fetcher).await?;
+        Ok(names.report(report))
+    }
+
+    async fn sync_worker_by_name(&self, request: NamedSyncRequest) -> Result<Vec<NamedSyncResult>> {
+        let names = server_names::resolve(&self.jobworkerp_server_app, request.names()?).await?;
+        let results = self.sync_worker(request.into_request(&names)?).await?;
+        Ok(names.sync_results(results))
+    }
+}
+
+impl TargetReadinessAppImpl {
+    async fn check(
+        &self,
+        request: CheckRequest,
+        fetcher: &DefinitionFetcher,
+    ) -> Result<ReadinessReport> {
+        check_request_shape(&request)?;
         let target_worker = match &request.target {
             CheckTarget::Worker { name } => Some(name.as_str()),
             _ => None,
@@ -203,7 +325,7 @@ impl TargetReadinessApp for TargetReadinessAppImpl {
         let (mut asked, early_analysis): (Asked, Option<Analysis>) =
             tokio::join!(round_one, async {
                 match early_definition {
-                    Some(definition) => Some(self.read_definition(definition).await),
+                    Some(definition) => Some(read_definition(definition, fetcher).await),
                     None => None,
                 }
             });
@@ -217,7 +339,7 @@ impl TargetReadinessApp for TargetReadinessAppImpl {
         let mut analysis = match early_analysis {
             Some(analysis) => analysis,
             None => match target_definition(&request, reference_worker.as_ref()) {
-                Some(definition) => self.read_definition(definition).await,
+                Some(definition) => read_definition(definition, fetcher).await,
                 None => Analysis::default(),
             },
         };
@@ -279,80 +401,6 @@ impl TargetReadinessApp for TargetReadinessAppImpl {
         })
     }
 
-    async fn sync_worker(&self, request: SyncRequest) -> Result<Vec<SyncResult>> {
-        check_sync_targets(&request)?;
-        let source_server = match self.locate(request.source_server_id).await? {
-            Located::Server(server) => server,
-            Located::Disabled => {
-                return Err(failed_precondition(
-                    "the source server is disabled".to_string(),
-                ))
-            }
-            Located::Deleted => {
-                return Err(not_found("the source server is not registered".to_string()))
-            }
-        };
-        let source = within_limit(async {
-            let connection = source_server.connect().await?;
-            worker_facts(&connection, &request.worker_name).await
-        })
-        .await
-        .map_err(runtime_error)?
-        .ok_or_else(|| {
-            not_found(format!(
-                "the source server has no worker '{}'",
-                request.worker_name
-            ))
-        })?;
-        if source.runner_name.is_empty() {
-            return Err(failed_precondition(
-                "the runner of the source worker cannot be found".to_string(),
-            ));
-        }
-        let results = if source.data.periodic_interval > 0 {
-            // Registering it would start its periodic jobs on the target at once.
-            request
-                .target_server_ids
-                .iter()
-                .map(|id| {
-                    with_message(*id, SyncOutcome::Refused, "periodic workers are not copied")
-                })
-                .collect()
-        } else {
-            join_all(
-                request
-                    .target_server_ids
-                    .iter()
-                    .map(|id| self.sync_one(*id, &source, &request)),
-            )
-            .await
-        };
-        for result in &results {
-            tracing::info!(
-                worker = %request.worker_name,
-                source = request.source_server_id.value,
-                target = result.server_id.value,
-                outcome = ?result.outcome,
-                "synced a worker from one jobworkerp server to another"
-            );
-        }
-        Ok(results)
-    }
-}
-
-impl TargetReadinessAppImpl {
-    async fn read_definition(&self, (source, input): (Source, Option<Value>)) -> Analysis {
-        tokio::time::timeout(DEFINITION_LIMIT, analyze(source, input, &self.fetcher))
-            .await
-            .unwrap_or_else(|_| Analysis {
-                notices: vec![TargetNotice {
-                    code: NoticeCode::DefinitionUnavailable,
-                    detail: Some("reading the definition took too long".to_string()),
-                }],
-                ..Default::default()
-            })
-    }
-
     async fn sync_one(
         &self,
         target: JobworkerpServerId,
@@ -405,6 +453,21 @@ impl TargetReadinessAppImpl {
             Err(error) => with_message(target, SyncOutcome::Failed, error),
         }
     }
+}
+
+async fn read_definition(
+    (source, input): (Source, Option<Value>),
+    fetcher: &DefinitionFetcher,
+) -> Analysis {
+    tokio::time::timeout(DEFINITION_LIMIT, analyze(source, input, fetcher))
+        .await
+        .unwrap_or_else(|_| Analysis {
+            notices: vec![TargetNotice {
+                code: NoticeCode::DefinitionUnavailable,
+                detail: Some("reading the definition took too long".to_string()),
+            }],
+            ..Default::default()
+        })
 }
 
 fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
@@ -725,23 +788,112 @@ mod tests {
         SyncRequest {
             worker_name: "w".to_string(),
             source_server_id: JobworkerpServerId { value: source },
-            target_server_ids: targets
-                .iter()
-                .map(|value| JobworkerpServerId { value: *value })
-                .collect(),
+            target_server_ids: ids(targets.iter().copied()),
             accept_settings_schema_difference: false,
             allow_runner_change: false,
         }
     }
 
+    fn ids(values: impl IntoIterator<Item = i64>) -> Vec<JobworkerpServerId> {
+        values
+            .into_iter()
+            .map(|value| JobworkerpServerId { value })
+            .collect()
+    }
+
+    fn check_request(target: CheckTarget, servers: impl IntoIterator<Item = i64>) -> CheckRequest {
+        CheckRequest {
+            target,
+            server_ids: ids(servers),
+            reference_server_id: None,
+            args: None,
+            source_candidate_server_ids: Vec::new(),
+        }
+    }
+
+    fn worker(name: &str) -> CheckTarget {
+        CheckTarget::Worker {
+            name: name.to_string(),
+        }
+    }
+
+    fn refusal(result: Result<()>) -> String {
+        let error = result.expect_err("the request must be refused");
+        match error.downcast_ref::<infra::error::UiEventHandlerError>() {
+            Some(infra::error::UiEventHandlerError::InvalidArgument(message)) => message.clone(),
+            _ => panic!("not an invalid argument: {error:#}"),
+        }
+    }
+
     #[test]
     fn sync_targets_are_distinct_servers_other_than_the_source() {
-        assert!(check_sync_targets(&sync_request(1, &[2, 3])).is_ok());
+        assert!(check_sync_shape(&sync_request(1, &[2, 3])).is_ok());
         for targets in [&[][..], &[2, 2], &[2, 1]] {
-            assert!(
-                check_sync_targets(&sync_request(1, targets)).is_err(),
-                "{targets:?}"
-            );
+            refusal(check_sync_shape(&sync_request(1, targets)));
         }
+    }
+
+    #[test]
+    fn a_sync_needs_a_worker_name() {
+        let mut request = sync_request(1, &[2]);
+        request.worker_name = " ".to_string();
+        assert!(refusal(check_sync_shape(&request)).contains("worker_name"));
+    }
+
+    #[test]
+    fn a_well_formed_check_passes() {
+        let mut request = check_request(worker("w"), [1, 2]);
+        request.reference_server_id = Some(JobworkerpServerId { value: 3 });
+        request.source_candidate_server_ids = ids([1, 4]);
+        request.args = Some("x".repeat(65536));
+        assert!(check_request_shape(&request).is_ok());
+        let inline = CheckTarget::InlineWorkflow {
+            definition: "x".repeat(MAX_DEFINITION_BYTES),
+            channel: None,
+        };
+        assert!(check_request_shape(&check_request(inline, [1])).is_ok());
+    }
+
+    #[test]
+    fn the_server_list_is_checked_like_a_schedules() {
+        refusal(check_request_shape(&check_request(worker("w"), [])));
+        refusal(check_request_shape(&check_request(worker("w"), [1, 1])));
+        assert!(check_request_shape(&check_request(worker("w"), 1..=32)).is_ok());
+        refusal(check_request_shape(&check_request(worker("w"), 1..=33)));
+
+        let mut request = check_request(worker("w"), [1]);
+        request.source_candidate_server_ids = ids(1..=32);
+        assert!(check_request_shape(&request).is_ok());
+        request.source_candidate_server_ids = ids(1..=33);
+        assert!(refusal(check_request_shape(&request)).contains("source candidate"));
+    }
+
+    #[test]
+    fn an_empty_or_oversized_target_is_refused() {
+        let empty_url = CheckTarget::WorkflowUrl {
+            url: " ".to_string(),
+            channel: None,
+        };
+        let oversized = CheckTarget::InlineWorkflow {
+            definition: "x".repeat(MAX_DEFINITION_BYTES + 1),
+            channel: None,
+        };
+        let empty_definition = CheckTarget::InlineWorkflow {
+            definition: String::new(),
+            channel: None,
+        };
+        for (target, field) in [
+            (worker(" "), "worker_name"),
+            (empty_url, "workflow_url"),
+            (oversized, "definition"),
+            (empty_definition, "definition"),
+        ] {
+            let message = refusal(check_request_shape(&check_request(target, [1])));
+            assert!(message.contains(field), "{message}");
+        }
+
+        let mut request = check_request(worker("w"), [1]);
+        request.args = Some("x".repeat(65537));
+        refusal(check_request_shape(&request));
     }
 }

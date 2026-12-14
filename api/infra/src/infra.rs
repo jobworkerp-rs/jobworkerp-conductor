@@ -5,6 +5,7 @@ pub mod jobworkerp_node;
 pub mod jobworkerp_server;
 pub mod module;
 pub mod notification;
+pub mod plugin_install;
 pub(in crate::infra) mod resource;
 pub mod slack_event_handler;
 #[cfg(not(feature = "mysql"))]

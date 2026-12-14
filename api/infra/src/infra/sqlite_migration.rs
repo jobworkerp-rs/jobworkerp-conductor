@@ -508,6 +508,43 @@ mod tests {
         assert_eq!(name, "local");
     }
 
+    #[tokio::test]
+    async fn a_database_gets_the_plugin_tables_and_keeps_its_servers() {
+        let db = TestDb::new();
+        let pool = db.pool().await;
+        exec(&pool, BASELINE_SCHEMA).await;
+        exec(
+            &pool,
+            "INSERT INTO jobworkerp_server (id, name, host, port, ssl_enabled, enabled, created_at, updated_at) \
+             VALUES (1, 'local', '127.0.0.1', '9000', 0, 1, 10, 10)",
+        )
+        .await;
+
+        migrate(&pool).await.unwrap();
+
+        let tables = user_tables(&pool).await.unwrap();
+        assert!(tables.contains("jobworkerp_server_plugin"), "{tables:?}");
+        assert!(tables.contains("plugin_operation"), "{tables:?}");
+        let name: String = sqlx::query_scalar("SELECT name FROM jobworkerp_server WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(name, "local");
+        // One unfinished operation per server and plugin; finished ones (active NULL) repeat.
+        let insert = |id: i64, active: Option<i64>| {
+            sqlx::query(
+                "INSERT INTO plugin_operation (id, jobworkerp_server_id, plugin_id, action, status, source, active, owner, created_at, updated_at) \
+                 VALUES (?, 1, 'whisper', 1, 2, 1, ?, 'o', 0, 0)",
+            )
+            .bind(id)
+            .bind(active)
+        };
+        insert(1, None).execute(&pool).await.unwrap();
+        insert(2, None).execute(&pool).await.unwrap();
+        insert(3, Some(1)).execute(&pool).await.unwrap();
+        assert!(insert(4, Some(1)).execute(&pool).await.is_err());
+    }
+
     async fn cron_scheduler_servers(pool: &SqlitePool) -> Vec<(i64, i64, i64)> {
         sqlx::query_as(
             "SELECT cron_scheduler_id, jobworkerp_server_id, position \

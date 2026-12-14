@@ -1,6 +1,6 @@
 ---
 name: jobworkerp-conductor-hosts
-description: Operate hosts that run jobworkerp through the MCP server of jobworkerp-conductor - pick a host, inspect it, run commands or other runners on it, register reusable workers and workflows, and follow queued jobs. Use when the user asks to check, diagnose, repair or run something on one or more hosts managed by a conductor.
+description: Operate hosts that run jobworkerp through the MCP server of jobworkerp-conductor - pick a host, inspect it, run commands or other runners on it, register reusable workers and workflows, follow queued jobs, and install or remove runner plugins. Use when the user asks to check, diagnose, repair or run something on one or more hosts managed by a conductor.
 ---
 
 # Operating jobworkerp hosts through jobworkerp-conductor
@@ -37,6 +37,13 @@ user and stop, rather than trying to reach the hosts another way.
 | `delete_worker` | Remove a worker from a host. |
 | `get_execution` | State and result of an execution. |
 | `cancel_execution` | Stop an execution queued with `wait: false`. |
+| `check_readiness` | Per host, whether a worker or a workflow (by URL) can run there: the workers, runners and channels it needs. A missing worker lists the hosts that have it (`available_on`). Changes nothing. |
+| `sync_worker` | Copy a worker, with its whole definition, from one host to others. |
+| `list_plugins` | The runner plugins of the plugin registry, with their versions and variants. |
+| `check_plugin` | With `plugin`: per host, whether it can be installed (`verdict`, `issues`, the `variant` chosen). Without: what each host has installed, what was installed through the conductor (`desired`), where they differ (`drift`) and the last operation. Changes nothing. |
+| `install_plugin` | Start installing a plugin on hosts: on all of them or, when one is refused, on none. Returns an operation id per host. |
+| `uninstall_plugin` | Start removing a plugin and its runner from hosts. Returns an operation id per host. |
+| `get_plugin_operation` | State of plugin operations. |
 
 Two kinds of function exist. A **runner** is a built-in capability (`COMMAND`,
 `HTTP_REQUEST`, `DOCKER`, `WORKFLOW`, ...) that you call with settings and
@@ -85,8 +92,11 @@ variables does not carry over. Put steps that depend on each other in one
 Ask the user and wait for a clear yes before anything that can lose data or
 interrupt a service. This includes repairing or formatting a filesystem,
 deleting files, stopping or restarting a service or the host, changing
-partitions or RAID arrays, and overwriting configuration. State the exact
-command and the host when you ask. Read-only inspection needs no confirmation.
+partitions or RAID arrays, overwriting configuration, copying a worker over
+another with `sync_worker`, and installing, updating or removing a plugin (a
+plugin is code the host runs, and removing one removes its runner). State the
+exact command, or the plugin, version and hosts, when you ask. Read-only
+inspection needs no confirmation.
 
 Every execution is recorded by the conductor with its host, function and
 arguments, and is shown in its admin UI, so do not put secrets in arguments.
@@ -106,6 +116,32 @@ work that takes long, queue it instead:
    means it is stopping). Stop polling and report to the user when the state is
    `enqueue_failed`, or stays `unavailable` or `unknown` for a minute: the host
    may be down, and polling longer will not change that.
+
+## Plugins
+
+A plugin adds a runner to a host. The conductor fetches it from its plugin
+registry, checks it and sends it to the host; you name only the plugin, an
+optional version and variant, and the hosts.
+
+1. `list_plugins` to find the plugin, then `check_plugin` with `plugin` and the
+   hosts. Read each host's `verdict` and `issues`: `incompatible` and
+   `undetermined` hosts cannot take it (for example `install_disabled`: the
+   host's jobworkerp does not accept plugins), and `compatible_with_warnings`
+   needs `accept_warnings: true`, which you pass only after the user agreed to
+   the warnings.
+2. Ask the user (see Destructive operations), then `install_plugin`. If any
+   host is refused, nothing starts and the result is an error with the
+   judgment.
+3. The work goes on in the background. Poll `get_plugin_operation` with the
+   operation ids until each `status` is `succeeded`, `failed` or
+   `interrupted`. When it failed, report `error_code` and `error`. When it is
+   `interrupted` or `outcome_uncertain` is true, the host may have finished it
+   anyway: `check_plugin` shows what it has now.
+4. After an install, the plugin's runner shows in `list_functions`.
+
+`uninstall_plugin` is refused (`error_code` `IN_USE`) while workers or function
+sets on the host use the runner; `error_details` names them. Tell the user and
+ask whether to delete them first; never delete them on your own.
 
 ## Reusing work
 

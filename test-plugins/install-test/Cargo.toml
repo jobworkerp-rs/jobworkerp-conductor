@@ -1,0 +1,18 @@
+# Small V2 plugins the plugin install e2e test installs on a real jobworkerp
+# (api/app/tests/plugin_install_e2e.rs). A workspace of its own, outside
+# conductor's: built only for that test, with
+#   cargo build --release --manifest-path test-plugins/install-test/Cargo.toml
+[workspace]
+resolver = "3"
+members = ["v1", "v2"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# The plugin ABI of the jobworkerp the CI runs (scripts/fetch-all-in-one-inputs.sh).
+jobworkerp-plugin-abi = { git = "https://github.com/jobworkerp-rs/jobworkerp-rs.git", tag = "v0.27.0" }
+async-trait = "0.1"

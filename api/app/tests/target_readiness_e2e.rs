@@ -11,9 +11,9 @@ mod test_rdb;
 use app::app::jobworkerp_server::JobworkerpServerAppImpl;
 use app::app::notification::ConfigChangeNotificationServiceImpl;
 use app::app::target_readiness::{
-    CheckRequest, CheckTarget, IssueCode, IssueOrigin, NoticeCode, ReadinessReport, ReadinessState,
-    ServerReadiness, SyncOutcome, SyncRequest, SyncResult, TargetReadinessApp,
-    TargetReadinessAppImpl, WorkerField,
+    CheckRequest, CheckTarget, IssueCode, IssueOrigin, NamedCheckRequest, NamedSyncRequest,
+    NoticeCode, ReadinessReport, ReadinessState, ServerReadiness, SyncOutcome, SyncRequest,
+    SyncResult, TargetNotice, TargetReadinessApp, TargetReadinessAppImpl, WorkerField,
 };
 use infra::error::UiEventHandlerError;
 use infra::infra::jobworkerp_server::rdb::{
@@ -186,6 +186,128 @@ fn issue_codes(server: &ServerReadiness) -> Vec<(IssueCode, String, IssueOrigin)
         .iter()
         .map(|i| (i.code, i.subject.clone(), i.origin))
         .collect()
+}
+
+fn app_error(error: anyhow::Error) -> UiEventHandlerError {
+    error
+        .downcast::<UiEventHandlerError>()
+        .expect("an error of the app")
+}
+
+fn named_check(servers: &[&str]) -> NamedCheckRequest {
+    NamedCheckRequest {
+        servers: servers.iter().map(|s| s.to_string()).collect(),
+        worker: Some("w".to_string()),
+        workflow_url: None,
+        channel: None,
+        arguments: None,
+        reference_server: None,
+        source_candidates: Vec::new(),
+    }
+}
+
+fn named_sync(source: &str, target: &str) -> NamedSyncRequest {
+    NamedSyncRequest {
+        worker: "w".to_string(),
+        source: source.to_string(),
+        servers: vec![target.to_string()],
+        accept_settings_schema_difference: false,
+        allow_runner_change: false,
+    }
+}
+
+/// Needs no jobworkerp: a disabled server is not asked, and names are resolved first.
+#[test]
+fn servers_are_named_and_a_disabled_one_is_reported_as_such() {
+    run(async {
+        let h = setup().await;
+        let off_id = h.register("off", 1, false).await;
+
+        let report = h
+            .app
+            .check_readiness_by_name(named_check(&["off"]))
+            .await
+            .expect("check by name");
+        assert_eq!(report.servers.len(), 1);
+        assert_eq!(report.servers[0].server, "off");
+        assert_eq!(report.servers[0].server_id, off_id.value);
+        assert_eq!(report.servers[0].state, ReadinessState::Disabled);
+
+        let unknown = h
+            .app
+            .check_readiness_by_name(named_check(&["off", "nowhere"]))
+            .await
+            .expect_err("an unknown name");
+        assert!(matches!(
+            app_error(unknown),
+            UiEventHandlerError::NotFound(message) if message == "server 'nowhere' is not registered"
+        ));
+
+        let unknown_target = h
+            .app
+            .sync_worker_by_name(named_sync("off", "nowhere"))
+            .await
+            .expect_err("an unknown target");
+        assert!(matches!(
+            app_error(unknown_target),
+            UiEventHandlerError::NotFound(_)
+        ));
+        h.register("off-too", 2, false).await;
+        let disabled_source = h
+            .app
+            .sync_worker_by_name(named_sync("off", "off-too"))
+            .await
+            .expect_err("a disabled source");
+        assert!(matches!(
+            app_error(disabled_source),
+            UiEventHandlerError::FailedPrecondition(_)
+        ));
+    });
+}
+
+fn unavailable(notices: &[TargetNotice]) -> String {
+    notices
+        .iter()
+        .find(|n| n.code == NoticeCode::DefinitionUnavailable)
+        .and_then(|n| n.detail.clone())
+        .unwrap_or_else(|| panic!("no unavailable notice in {notices:?}"))
+}
+
+/// Callers by name are agents, which are not trusted with the network conductor sits in.
+#[test]
+fn a_check_by_name_fetches_definitions_from_public_addresses_only() {
+    run(async {
+        let h = setup().await;
+        let off_id = h.register("off", 1, false).await;
+        // Nothing listens there: a fetch that is attempted fails to connect.
+        let url = "http://127.0.0.1:1/wf.yaml";
+        let by_id = h
+            .check(
+                CheckTarget::WorkflowUrl {
+                    url: url.to_string(),
+                    channel: None,
+                },
+                &[off_id],
+            )
+            .await;
+        let attempted = unavailable(&by_id.notices);
+        assert!(attempted.contains("cannot fetch"), "{attempted}");
+
+        let by_name = h
+            .app
+            .check_readiness_by_name(NamedCheckRequest {
+                worker: None,
+                workflow_url: Some(url.to_string()),
+                ..named_check(&["off"])
+            })
+            .await
+            .expect("check by name");
+        let refused = unavailable(&by_name.notices);
+        assert!(
+            refused.contains("only public addresses are fetched"),
+            "{refused}"
+        );
+    });
 }
 
 #[test]
@@ -557,9 +679,6 @@ fn workers_are_not_written_where_they_would_be_wrong() {
             .sync_worker(sync("nowhere", b_id, &[a_id]))
             .await
             .unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<UiEventHandlerError>(),
-            Some(UiEventHandlerError::NotFound(_))
-        ));
+        assert!(matches!(app_error(error), UiEventHandlerError::NotFound(_)));
     });
 }

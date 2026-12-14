@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.0.1"
+version.workspace = true
 license.workspace = true
 publish = false
 authors = ["sutr"]
@@ -23,6 +23,7 @@ async-trait = { workspace = true }
 envy = { workspace = true }
 futures = { workspace = true }
 hmac = { workspace = true }
+lzma-rust2 = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
@@ -31,15 +32,23 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 stretto = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 sqlx = { workspace = true }
-tempfile = "3"
+# Builds the PluginService errors jobworkerp sends, to test how they are recorded.
+tonic-types = "0.14"
+# Compresses the test plugins served by the plugin install e2e test, as releases do.
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 
 [features]
 mysql = ["infra/mysql", "infra-utils/mysql"]

@@ -27,6 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "protobuf/jobworkerp_conductor/data/slack_event_handler.proto",
                 "protobuf/jobworkerp_conductor/data/execution_ref.proto",
                 "protobuf/jobworkerp_conductor/data/event.proto",
+                "protobuf/jobworkerp_conductor/data/plugin.proto",
             ],
             &["protobuf"],
         )

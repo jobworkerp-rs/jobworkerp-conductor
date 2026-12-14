@@ -1,9 +1,14 @@
-//! Maps MCP tool calls onto the server-operation app.
+//! Maps MCP tool calls onto the server-operation, target-readiness and plugin install apps.
 
 use crate::tools::{self, ExecuteArgs, ExecutionArgs, FunctionArgs, ServerArgs, WorkerArgs};
+use app::app::plugin_install::{
+    NamedCatalogRequest, NamedInstallRequest, NamedOperationRequest, NamedPluginCheckRequest,
+    NamedUninstallRequest, PluginInstallApp,
+};
 use app::app::server_operation::{
     error_message, ExecutionState, ServerOperationApp, UpsertWorkerRequest,
 };
+use app::app::target_readiness::{NamedCheckRequest, NamedSyncRequest, TargetReadinessApp};
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, JsonObject, ListToolsResult,
@@ -19,6 +24,8 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ConductorMcpHandler {
     app: Arc<dyn ServerOperationApp>,
+    readiness: Arc<dyn TargetReadinessApp>,
+    plugins: Arc<dyn PluginInstallApp>,
 }
 
 impl std::fmt::Debug for ConductorMcpHandler {
@@ -69,8 +76,16 @@ fn result(value: Value, failed: bool) -> CallToolResult {
 }
 
 impl ConductorMcpHandler {
-    pub fn new(app: Arc<dyn ServerOperationApp>) -> Self {
-        Self { app }
+    pub fn new(
+        app: Arc<dyn ServerOperationApp>,
+        readiness: Arc<dyn TargetReadinessApp>,
+        plugins: Arc<dyn PluginInstallApp>,
+    ) -> Self {
+        Self {
+            app,
+            readiness,
+            plugins,
+        }
     }
 
     async fn dispatch(
@@ -127,6 +142,49 @@ impl ConductorMcpHandler {
             tools::CANCEL_EXECUTION => {
                 let cancelled = app.cancel_execution(execution_id(arguments)?).await?;
                 result(json!({"cancelled": cancelled}), false)
+            }
+            tools::CHECK_READINESS => {
+                let request: NamedCheckRequest = parse(arguments)?;
+                let report = self.readiness.check_readiness_by_name(request).await?;
+                result(to_value(report)?, false)
+            }
+            tools::SYNC_WORKER => {
+                let request: NamedSyncRequest = parse(arguments)?;
+                let results = self.readiness.sync_worker_by_name(request).await?;
+                let failed = results.iter().any(|result| !result.succeeded());
+                result(json!({"results": to_value(results)?}), failed)
+            }
+            tools::LIST_PLUGINS => {
+                let request: NamedCatalogRequest = parse(arguments)?;
+                result(
+                    to_value(self.plugins.list_catalog_named(request).await?)?,
+                    false,
+                )
+            }
+            tools::CHECK_PLUGIN => {
+                let request: NamedPluginCheckRequest = parse(arguments)?;
+                result(to_value(self.plugins.check_by_name(request).await?)?, false)
+            }
+            tools::INSTALL_PLUGIN => {
+                let request: NamedInstallRequest = parse(arguments)?;
+                let report = self.plugins.install_by_name(request).await?;
+                // Refused by the judgment: an error the model reads the reasons of.
+                let failed = !report.started;
+                result(to_value(report)?, failed)
+            }
+            tools::UNINSTALL_PLUGIN => {
+                let request: NamedUninstallRequest = parse(arguments)?;
+                result(
+                    to_value(self.plugins.uninstall_by_name(request).await?)?,
+                    false,
+                )
+            }
+            tools::GET_PLUGIN_OPERATION => {
+                let request: NamedOperationRequest = parse(arguments)?;
+                result(
+                    to_value(self.plugins.operations_by_name(request).await?)?,
+                    false,
+                )
             }
             other => return Err(ToolError::UnknownTool(format!("unknown tool '{other}'"))),
         })

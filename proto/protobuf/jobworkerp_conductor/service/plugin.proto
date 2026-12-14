@@ -1,0 +1,218 @@
+syntax = "proto3";
+
+package jobworkerp_conductor.service;
+
+import "jobworkerp_conductor/data/jobworkerp_server.proto";
+import "jobworkerp_conductor/data/plugin.proto";
+
+// Plugins of the plugin registry (CONDUCTOR_PLUGIN_REGISTRY_URL) installed on the jobworkerp
+// servers conductor manages. conductor fetches and checks each file and sends it to the
+// servers' PluginService (jobworkerp 0.27.0 or later, PLUGIN_INSTALL_ENABLED). Installs and
+// uninstalls run in the background; follow them with FindOperationList.
+service PluginService {
+  // The plugins of the registry.
+  rpc ListCatalog(ListPluginCatalogRequest) returns (ListPluginCatalogResponse);
+  // Whether a plugin can be installed on each server, and which variant would be.
+  rpc CheckCompatibility(CheckPluginCompatibilityRequest) returns (CheckPluginCompatibilityResponse);
+  // Starts installing a plugin on the servers. Nothing starts anywhere when one server cannot be
+  // judged, is incompatible, or has warnings without accept_warnings.
+  rpc Install(InstallPluginRequest) returns (InstallPluginResponse);
+  // Starts removing a plugin from the servers.
+  rpc Uninstall(UninstallPluginRequest) returns (UninstallPluginResponse);
+  // What each server has installed, what is wanted on it, and the last operation per plugin.
+  rpc FindServerPluginList(FindServerPluginListRequest) returns (stream ServerPluginStatus);
+  // Operations, newest first.
+  rpc FindOperationList(FindPluginOperationListRequest) returns (stream jobworkerp_conductor.data.PluginOperation);
+}
+
+message ListPluginCatalogRequest {
+  // Read the registry again instead of the copy kept for ten minutes.
+  bool refresh = 1;
+}
+
+enum PluginCatalogWarningCode {
+  PLUGIN_CATALOG_WARNING_CODE_UNSPECIFIED = 0;
+  PLUGIN_CATALOG_WARNING_CODE_INVALID_PLUGIN = 1;
+  PLUGIN_CATALOG_WARNING_CODE_INVALID_VERSION = 2;
+  PLUGIN_CATALOG_WARNING_CODE_INVALID_VARIANT = 3;
+  PLUGIN_CATALOG_WARNING_CODE_DUPLICATE_PLUGIN = 4;
+  PLUGIN_CATALOG_WARNING_CODE_DUPLICATE_VERSION = 5;
+  PLUGIN_CATALOG_WARNING_CODE_DUPLICATE_VARIANT = 6;
+  PLUGIN_CATALOG_WARNING_CODE_UNREADABLE_YANKED = 7;
+  PLUGIN_CATALOG_WARNING_CODE_VALUE_TOO_LONG = 8;
+  PLUGIN_CATALOG_WARNING_CODE_WARNINGS_OMITTED = 9;
+}
+
+// An item of the registry that was skipped or read with caution.
+message PluginCatalogWarning {
+  optional string plugin_id = 1;
+  optional string version = 2;
+  optional string variant = 3;
+  PluginCatalogWarningCode code = 4;
+  string message = 5;
+}
+
+message ListPluginCatalogResponse {
+  repeated jobworkerp_conductor.data.PluginCatalogEntry plugins = 1;
+  repeated PluginCatalogWarning warnings = 2;
+}
+
+// A server to install on, and the variant to install when it is not to be chosen.
+message PluginTarget {
+  jobworkerp_conductor.data.JobworkerpServerId server_id = 1;
+  optional string variant = 2;
+}
+
+message CheckPluginCompatibilityRequest {
+  string plugin_id = 1;
+  // The newest version not withdrawn when unset.
+  optional string version = 2;
+  // 1 to 32 distinct servers.
+  repeated PluginTarget targets = 3;
+}
+
+enum PluginCompatibilityVerdict {
+  PLUGIN_COMPATIBILITY_VERDICT_UNSPECIFIED = 0;
+  PLUGIN_COMPATIBILITY_VERDICT_COMPATIBLE = 1;
+  PLUGIN_COMPATIBILITY_VERDICT_COMPATIBLE_WITH_WARNINGS = 2;
+  PLUGIN_COMPATIBILITY_VERDICT_INCOMPATIBLE = 3;
+  PLUGIN_COMPATIBILITY_VERDICT_UNDETERMINED = 4;
+}
+
+enum PluginIssueSeverity {
+  PLUGIN_ISSUE_SEVERITY_UNSPECIFIED = 0;
+  PLUGIN_ISSUE_SEVERITY_INFO = 1;
+  PLUGIN_ISSUE_SEVERITY_WARNING = 2;
+  PLUGIN_ISSUE_SEVERITY_INCOMPATIBLE = 3;
+  PLUGIN_ISSUE_SEVERITY_UNDETERMINED = 4;
+}
+
+enum PluginIssueCode {
+  PLUGIN_ISSUE_CODE_UNSPECIFIED = 0;
+  PLUGIN_ISSUE_CODE_UNREACHABLE = 1;
+  PLUGIN_ISSUE_CODE_AUTH_REQUIRED = 2;
+  PLUGIN_ISSUE_CODE_SERVER_DISABLED = 3;
+  PLUGIN_ISSUE_CODE_UNSUPPORTED_SERVER = 4;
+  PLUGIN_ISSUE_CODE_INSTALL_DISABLED = 5;
+  PLUGIN_ISSUE_CODE_SCALABLE = 6;
+  PLUGIN_ISSUE_CODE_ABI_MISMATCH = 7;
+  PLUGIN_ISSUE_CODE_NO_VARIANT_FOR_TARGET = 8;
+  PLUGIN_ISSUE_CODE_VARIANT_NOT_FOUND = 9;
+  PLUGIN_ISSUE_CODE_VARIANT_TARGET_MISMATCH = 10;
+  PLUGIN_ISSUE_CODE_UNSUPPORTED_VARIANT = 11;
+  PLUGIN_ISSUE_CODE_VARIANT_AMBIGUOUS = 12;
+  PLUGIN_ISSUE_CODE_TOO_LARGE = 13;
+  PLUGIN_ISSUE_CODE_GPU_TOO_OLD = 14;
+  PLUGIN_ISSUE_CODE_OS_TOO_OLD = 15;
+  PLUGIN_ISSUE_CODE_RUNNER_NAME_TAKEN = 16;
+  PLUGIN_ISSUE_CODE_RUNNER_NAME_CHANGED = 17;
+  PLUGIN_ISSUE_CODE_NO_NVIDIA_GPU = 18;
+  PLUGIN_ISSUE_CODE_YANKED = 19;
+  PLUGIN_ISSUE_CODE_GPU_UNVERIFIED = 20;
+  PLUGIN_ISSUE_CODE_OS_UNVERIFIED = 21;
+  PLUGIN_ISSUE_CODE_RUNNER_IN_USE = 22;
+  PLUGIN_ISSUE_CODE_ALREADY_INSTALLED = 23;
+  PLUGIN_ISSUE_CODE_UPGRADE = 24;
+  PLUGIN_ISSUE_CODE_DOWNGRADE = 25;
+  PLUGIN_ISSUE_CODE_VARIANT_CHANGE = 26;
+  PLUGIN_ISSUE_CODE_NOT_IN_REGISTRY = 27;
+}
+
+message PluginCompatibilityIssue {
+  PluginIssueCode code = 1;
+  PluginIssueSeverity severity = 2;
+  string message = 3;
+}
+
+message ServerPluginCompatibility {
+  jobworkerp_conductor.data.JobworkerpServerId server_id = 1;
+  PluginCompatibilityVerdict verdict = 2;
+  // The variant that would be installed; unset when none could be chosen.
+  optional string variant = 3;
+  repeated PluginCompatibilityIssue issues = 4;
+  // What the server has of the plugin, when it could be read.
+  optional jobworkerp_conductor.data.ServerInstalledPlugin installed = 5;
+  optional jobworkerp_conductor.data.ServerPlugin desired = 6;
+  optional jobworkerp_conductor.data.PluginOperation last_operation = 7;
+}
+
+message CheckPluginCompatibilityResponse {
+  // The version judged (the one requested, or the default).
+  string version = 1;
+  // In the order of the targets.
+  repeated ServerPluginCompatibility servers = 2;
+}
+
+message InstallPluginRequest {
+  string plugin_id = 1;
+  optional string version = 2;
+  repeated PluginTarget targets = 3;
+  // Install where the judgment has warnings (e.g. a withdrawn version, no NVIDIA GPU found).
+  bool accept_warnings = 4;
+}
+
+message InstallPluginResponse {
+  // False when the judgment refused the install; nothing was started then.
+  bool started = 1;
+  // One per target, in their order, when started.
+  repeated jobworkerp_conductor.data.PluginOperationId operation_ids = 2;
+  string version = 3;
+  repeated ServerPluginCompatibility servers = 4;
+}
+
+message UninstallPluginRequest {
+  string plugin_id = 1;
+  // 1 to 32 distinct servers.
+  repeated jobworkerp_conductor.data.JobworkerpServerId server_ids = 2;
+  // Remove the runner even when workers or function sets use it; they then name a runner that
+  // no longer exists.
+  bool force = 3;
+}
+
+message UninstallPluginResponse {
+  // One per server, in their order.
+  repeated jobworkerp_conductor.data.PluginOperationId operation_ids = 1;
+}
+
+message FindServerPluginListRequest {
+  // Every registered server when empty; otherwise at most 32.
+  repeated jobworkerp_conductor.data.JobworkerpServerId server_ids = 1;
+}
+
+enum PluginDriftKind {
+  PLUGIN_DRIFT_KIND_UNSPECIFIED = 0;
+  // Wanted but not installed.
+  PLUGIN_DRIFT_KIND_MISSING = 1;
+  // Installed in another version or variant than wanted.
+  PLUGIN_DRIFT_KIND_DIFFERENT = 2;
+  // Installed as wanted, but its runner is not loaded from it.
+  PLUGIN_DRIFT_KIND_NOT_LOADED = 3;
+}
+
+// Where what a server has differs from what is wanted on it.
+message PluginDrift {
+  string plugin_id = 1;
+  PluginDriftKind kind = 2;
+}
+
+message ServerPluginStatus {
+  jobworkerp_conductor.data.JobworkerpServerId server_id = 1;
+  bool enabled = 2;
+  // Whether the installed plugins could be read; installed and drift are empty when not.
+  bool reachable = 3;
+  optional string error = 4;
+  repeated jobworkerp_conductor.data.ServerInstalledPlugin installed = 5;
+  repeated jobworkerp_conductor.data.ServerPlugin desired = 6;
+  repeated PluginDrift drift = 7;
+  // The last operation of each plugin on the server.
+  repeated jobworkerp_conductor.data.PluginOperation last_operations = 8;
+}
+
+message FindPluginOperationListRequest {
+  // These operations; or, when empty, the newest ones matching the filters below.
+  repeated jobworkerp_conductor.data.PluginOperationId ids = 1;
+  optional jobworkerp_conductor.data.JobworkerpServerId server_id = 2;
+  optional string plugin_id = 3;
+  // 100 when unset; at most 1000.
+  optional int32 limit = 4;
+}

@@ -6,6 +6,7 @@ use app::app::server_operation::{
 use rmcp::model::{JsonObject, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use shared::validation::MAX_CRON_SCHEDULER_SERVERS;
 
 pub const LIST_SERVERS: &str = "list_servers";
 pub const GET_SERVER: &str = "get_server";
@@ -16,6 +17,13 @@ pub const UPSERT_WORKER: &str = "upsert_worker";
 pub const DELETE_WORKER: &str = "delete_worker";
 pub const GET_EXECUTION: &str = "get_execution";
 pub const CANCEL_EXECUTION: &str = "cancel_execution";
+pub const CHECK_READINESS: &str = "check_readiness";
+pub const SYNC_WORKER: &str = "sync_worker";
+pub const LIST_PLUGINS: &str = "list_plugins";
+pub const CHECK_PLUGIN: &str = "check_plugin";
+pub const INSTALL_PLUGIN: &str = "install_plugin";
+pub const UNINSTALL_PLUGIN: &str = "uninstall_plugin";
+pub const GET_PLUGIN_OPERATION: &str = "get_plugin_operation";
 
 /// Shown to the client when it connects.
 pub const INSTRUCTIONS: &str = "\
@@ -29,6 +37,14 @@ Typical flow:
    It waits for the result by default. With wait=false (workers only) it returns an execution_id
    at once; poll get_execution for the state and result, or stop it with cancel_execution.
 4. upsert_worker registers a runner with fixed settings as a reusable worker on one or more servers.
+5. Before running a worker or a workflow on servers it has not run on, check_readiness says per
+   server whether the workers, runners and channels it needs are there. A missing worker lists the
+   servers that have it (available_on); sync_worker copies it from one of them.
+6. Plugins add runners to a server. list_plugins shows the plugin registry; check_plugin judges
+   per server whether a plugin can be installed (or, without a plugin, shows what each server has
+   and where it differs from what was installed through conductor). install_plugin and
+   uninstall_plugin only start the work and return operation ids: poll get_plugin_operation until
+   each is succeeded, failed or interrupted. A plugin is code the server runs: ask the user first.
 Every execution is recorded with its arguments and shown in the conductor admin UI: pass secrets
 in runner settings or a registered worker, not in arguments.
 Ask the user before running anything destructive on a host.";
@@ -60,6 +76,38 @@ fn kind() -> Value {
         "enum": ["runner", "worker"],
         "description": "Whether the name is a runner or a worker (see list_functions)",
     })
+}
+
+/// A list of server names; `required` lists need at least one.
+fn servers(description: &str, required: bool) -> Value {
+    let mut schema = json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "description": format!("{description} (at most {MAX_CRON_SCHEDULER_SERVERS})"),
+    });
+    if required {
+        schema["minItems"] = json!(1);
+    }
+    schema
+}
+
+fn flag(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
+}
+
+fn plugin() -> Value {
+    string("Plugin id from list_plugins")
+}
+
+fn plugin_version() -> Value {
+    string("Version to install; by default the newest that is not withdrawn")
+}
+
+fn plugin_variant() -> Value {
+    string(
+        "Variant (for example cpu or a GPU build) for every server; by default each server's \
+         is chosen for its platform and GPU",
+    )
 }
 
 fn execution_id() -> Value {
@@ -126,11 +174,9 @@ pub fn definitions() -> Vec<Tool> {
                     "channel": string(
                         "Channel to run on (runner only); omit for the default channel"
                     ),
-                    "wait": {
-                        "type": "boolean",
-                        "description": "false queues the job and returns at once (worker only). \
-                                        Default true",
-                    },
+                    "wait": flag(
+                        "false queues the job and returns at once (worker only). Default true"
+                    ),
                     "timeout_sec": {
                         "type": "integer",
                         "minimum": 1,
@@ -150,12 +196,7 @@ pub fn definitions() -> Vec<Tool> {
              settings and options as a whole. Reports success per server.",
             object(
                 json!({
-                    "servers": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": "Names of the servers to register the worker on",
-                    },
+                    "servers": servers("Names of the servers to register the worker on", true),
                     "runner_name": string("Runner the worker is made from"),
                     "name": string("Worker name"),
                     "description": string("What the worker does"),
@@ -190,6 +231,161 @@ pub fn definitions() -> Vec<Tool> {
             CANCEL_EXECUTION,
             "Cancel an execution that was queued with wait=false and has not finished.",
             object(json!({"execution_id": execution_id()}), &["execution_id"]),
+        ),
+        Tool::new(
+            CHECK_READINESS,
+            "Check, per server, whether a worker or a workflow (by URL) can run there: the \
+             workers, runners and channels it needs, including those the workflow's tasks use. \
+             Each server is ready, has_warnings, not_ready, unreachable or disabled, with issues \
+             such as worker_missing (with available_on: the servers that have it), \
+             channel_missing or worker_differs (a worker defined differently from the reference \
+             server's; its settings are compared by digest, never shown). Dependencies that \
+             cannot be known before a run are listed as unresolved. conductor fetches the \
+             workflow_url itself, from public addresses only. Advisory: nothing is changed.",
+            object(
+                json!({
+                    "servers": servers("Names of the servers to check", true),
+                    "worker": string("Worker to check; give this or workflow_url"),
+                    "workflow_url": string(
+                        "URL of a workflow definition to check; give this or worker"
+                    ),
+                    "channel": string(
+                        "Channel the workflow runs on (workflow_url only); omit for the \
+                         default channel"
+                    ),
+                    "arguments": {
+                        "description": "Arguments the run would get, to resolve the workflow's \
+                                        $workflow.input; an object, or a string sent as is",
+                    },
+                    "reference_server": string(
+                        "Server whose worker the others are compared with; by default the \
+                         first of servers that has it"
+                    ),
+                    "source_candidates": servers(
+                        "Other servers to look for a missing worker on, so available_on can \
+                         name them",
+                        false,
+                    ),
+                }),
+                &["servers"],
+            ),
+        ),
+        Tool::new(
+            SYNC_WORKER,
+            "Copy a worker from the source server to other servers, creating it or replacing \
+             theirs. The whole definition is copied, runner settings included (they are not \
+             shown), so values a server had on purpose are overwritten: ask the user first. \
+             Reports per server: created, updated, unchanged, or refused with the issues to \
+             address (the server lacks the worker's channel or runner, its worker uses another \
+             runner, the runner's settings schema differs, or the worker runs periodically, \
+             which is never copied), or failed.",
+            object(
+                json!({
+                    "worker": string("Name of the worker to copy"),
+                    "source": string("Server to copy the worker from"),
+                    "servers": servers("Servers to copy the worker to", true),
+                    "accept_settings_schema_difference": flag(
+                        "Copy even when the runner's settings schema differs on a server. \
+                         Default false"
+                    ),
+                    "allow_runner_change": flag(
+                        "Replace a worker of the same name that uses another runner. \
+                         Default false"
+                    ),
+                }),
+                &["worker", "source", "servers"],
+            ),
+        ),
+        Tool::new(
+            LIST_PLUGINS,
+            "List the plugins of the plugin registry conductor reads: id, runner name, \
+             description, license and versions (newest first) with their ABI, whether withdrawn \
+             (yanked) and their variants (platform target, GPU requirement, size, or \
+             unsupported). Warnings name registry items that were skipped.",
+            object(
+                json!({"refresh": flag("Read the registry again instead of the cached copy")}),
+                &[],
+            ),
+        ),
+        Tool::new(
+            CHECK_PLUGIN,
+            "With plugin: judge per server whether the plugin can be installed. Each server is \
+             compatible, compatible_with_warnings, incompatible or undetermined, with the \
+             variant that would be installed, issues (such as abi_mismatch, \
+             no_variant_for_target, install_disabled, runner_name_taken, upgrade, downgrade, \
+             runner_in_use), what the server has of the plugin, what was installed through \
+             conductor (desired) and the last operation. Without plugin: what each server has \
+             installed, what is desired there, where they differ (drift: missing, different, \
+             not_loaded) and the last operation per plugin; all servers when servers is \
+             omitted. Nothing is changed.",
+            object(
+                json!({
+                    "plugin": string("Plugin id from list_plugins; omit to see the servers' state"),
+                    "version": plugin_version(),
+                    "variant": plugin_variant(),
+                    "servers": servers(
+                        "Names of the servers; required with plugin, all servers without",
+                        false,
+                    ),
+                }),
+                &[],
+            ),
+        ),
+        Tool::new(
+            INSTALL_PLUGIN,
+            "Start installing a plugin from the registry on every server, or on none: when a \
+             server is incompatible, cannot be judged, or has warnings not accepted, nothing \
+             starts and the judgment is returned as an error to read. conductor fetches and \
+             checks the file itself. Returns an operation id per server; the work goes on in \
+             the background, so poll get_plugin_operation. A plugin is code the server runs and \
+             an update replaces the running one: ask the user first.",
+            object(
+                json!({
+                    "plugin": plugin(),
+                    "version": plugin_version(),
+                    "variant": plugin_variant(),
+                    "servers": servers("Names of the servers to install on", true),
+                    "accept_warnings": flag(
+                        "Install even where the judgment has warnings (such as no NVIDIA GPU \
+                         seen, or a withdrawn version). Default false"
+                    ),
+                }),
+                &["plugin", "servers"],
+            ),
+        ),
+        Tool::new(
+            UNINSTALL_PLUGIN,
+            "Start removing a plugin, and the runner it provides, from servers. A server where \
+             workers or function sets still use the runner refuses it (failed with error_code \
+             IN_USE and the users in error_details): ask the user what to do with them. \
+             Returns an operation id per server; poll get_plugin_operation. Ask the user first.",
+            object(
+                json!({
+                    "plugin": plugin(),
+                    "servers": servers("Names of the servers to remove the plugin from", true),
+                }),
+                &["plugin", "servers"],
+            ),
+        ),
+        Tool::new(
+            GET_PLUGIN_OPERATION,
+            "Show plugin operations by id: status (pending, running, succeeded, failed or \
+             interrupted), phase (fetching, transferring, registering), bytes sent of the \
+             total, and for a failure error_code, error_details and error. outcome_uncertain \
+             or interrupted means the server may have finished it anyway: check_plugin shows \
+             what it has. Ids no operation has are listed in not_found.",
+            object(
+                json!({
+                    "operation_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "Operation ids returned by install_plugin or \
+                                        uninstall_plugin",
+                    },
+                }),
+                &["operation_ids"],
+            ),
         ),
     ]
 }
@@ -270,7 +466,7 @@ mod tests {
     #[test]
     fn every_tool_has_a_closed_object_schema_naming_its_required_fields() {
         let tools = definitions();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 16);
         for tool in &tools {
             let schema = tool.input_schema.as_ref();
             assert_eq!(schema["type"], "object", "{}", tool.name);
@@ -308,6 +504,71 @@ mod tests {
         .into_request()
         .unwrap();
         assert!(!queued.wait);
+    }
+
+    #[test]
+    fn the_readiness_tools_take_servers_by_name() {
+        let tools = definitions();
+        let schema = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} is not defined"))
+                .input_schema
+                .clone()
+        };
+        let check = schema(CHECK_READINESS);
+        assert_eq!(check["required"], json!(["servers"]));
+        for field in [
+            "worker",
+            "workflow_url",
+            "channel",
+            "arguments",
+            "reference_server",
+            "source_candidates",
+        ] {
+            assert!(check["properties"][field].is_object(), "{field}");
+        }
+        let sync = schema(SYNC_WORKER);
+        assert_eq!(sync["required"], json!(["worker", "source", "servers"]));
+        for field in ["accept_settings_schema_difference", "allow_runner_change"] {
+            assert_eq!(sync["properties"][field]["type"], "boolean", "{field}");
+        }
+        assert!(INSTRUCTIONS.contains(CHECK_READINESS) && INSTRUCTIONS.contains(SYNC_WORKER));
+    }
+
+    #[test]
+    fn the_plugin_tools_name_no_url_and_no_forced_removal() {
+        let tools = definitions();
+        let schema = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} is not defined"))
+                .input_schema
+                .clone()
+        };
+        assert_eq!(
+            schema(INSTALL_PLUGIN)["required"],
+            json!(["plugin", "servers"])
+        );
+        assert_eq!(
+            schema(UNINSTALL_PLUGIN)["required"],
+            json!(["plugin", "servers"])
+        );
+        assert_eq!(schema(CHECK_PLUGIN)["required"], json!([]));
+        assert_eq!(
+            schema(GET_PLUGIN_OPERATION)["required"],
+            json!(["operation_ids"])
+        );
+        for name in [LIST_PLUGINS, CHECK_PLUGIN, INSTALL_PLUGIN, UNINSTALL_PLUGIN] {
+            let properties = schema(name)["properties"].clone();
+            assert!(properties.get("url").is_none(), "{name}");
+            assert!(properties.get("force").is_none(), "{name}");
+        }
+        for name in [INSTALL_PLUGIN, UNINSTALL_PLUGIN, GET_PLUGIN_OPERATION] {
+            assert!(INSTRUCTIONS.contains(name), "{name}");
+        }
     }
 
     #[test]

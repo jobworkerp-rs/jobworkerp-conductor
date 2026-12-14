@@ -4,7 +4,9 @@
 use crate::config::{AllowedHosts, McpConfig};
 use crate::handler::ConductorMcpHandler;
 use anyhow::{Context, Result};
+use app::app::plugin_install::PluginInstallApp;
 use app::app::server_operation::ServerOperationApp;
+use app::app::target_readiness::TargetReadinessApp;
 use axum::{
     extract::State,
     http::{header::AUTHORIZATION, HeaderMap, Request, StatusCode},
@@ -67,7 +69,12 @@ pub struct McpServer {
 impl McpServer {
     /// Binds the address now, so a bad or busy one fails the start-up instead
     /// of a background task.
-    pub async fn bind(config: McpConfig, app: Arc<dyn ServerOperationApp>) -> Result<Self> {
+    pub async fn bind(
+        config: McpConfig,
+        app: Arc<dyn ServerOperationApp>,
+        readiness: Arc<dyn TargetReadinessApp>,
+        plugins: Arc<dyn PluginInstallApp>,
+    ) -> Result<Self> {
         // The default session mode closes the response channel right after
         // each response, which breaks clients that keep the stream open.
         let mut http = StreamableHttpServerConfig::default();
@@ -80,7 +87,7 @@ impl McpServer {
             }
             AllowedHosts::List(hosts) => http.with_allowed_hosts(hosts),
         };
-        let handler = ConductorMcpHandler::new(app);
+        let handler = ConductorMcpHandler::new(app, readiness, plugins);
         let service: StreamableHttpService<ConductorMcpHandler, LocalSessionManager> =
             StreamableHttpService::new(
                 move || Ok(handler.clone()),

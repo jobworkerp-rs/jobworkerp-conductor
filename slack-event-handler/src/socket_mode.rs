@@ -76,12 +76,9 @@ impl SocketModeListener {
     pub async fn start(self: Arc<Self>, mut shutdown_rx: oneshot::Receiver<()>) -> Result<()> {
         tracing::info!("Starting Slack Socket Mode listener");
 
-        // Initialize rustls CryptoProvider if not already set
-        // This is required for rustls 0.23+ to avoid panic
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            tracing::debug!("Installed rustls ring CryptoProvider");
-        }
+        // conductor-main installs the provider in main; this covers callers
+        // that start the listener without it, such as tests.
+        jobworkerp_client::tls::install_default_crypto_provider();
 
         // Create Slack client
         let client = Arc::new(SlackClient::new(SlackClientHyperConnector::new()?));

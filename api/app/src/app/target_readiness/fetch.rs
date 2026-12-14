@@ -1,19 +1,22 @@
 //! Fetching the workflow definitions a readiness check reads. conductor fetches any URL an admin
 //! API caller names, so every fetch is bounded and the fetched text never goes back to the caller.
+//! A caller that is not trusted with the network conductor sits in gets a fetcher that reaches
+//! public addresses only.
 
-use futures::StreamExt;
+use crate::app::safe_fetch::{ClientLimits, FetchError, RequestLimits, SafeFetcher};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The largest workflow definition the check reads, whether fetched or sent in the request.
-pub const MAX_DEFINITION_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_DEFINITION_BYTES: usize = 1024 * 1024;
+
+const NOT_HTTP: &str = "only http and https URLs are fetched";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FetchLimits {
     pub timeout: Duration,
     pub max_bytes: usize,
-    pub max_redirects: usize,
     /// Editing a setting checks it again and again; a definition is fetched once in this time.
     pub cache_ttl: Duration,
     pub cache_entries: usize,
@@ -24,7 +27,6 @@ impl Default for FetchLimits {
         Self {
             timeout: Duration::from_secs(10),
             max_bytes: MAX_DEFINITION_BYTES,
-            max_redirects: 3,
             cache_ttl: Duration::from_secs(30),
             cache_entries: 64,
         }
@@ -40,7 +42,7 @@ pub(crate) fn is_remote(url: &str) -> bool {
 type Fetched = Result<String, String>;
 
 pub(crate) struct DefinitionFetcher {
-    client: reqwest::Client,
+    fetcher: SafeFetcher,
     limits: FetchLimits,
     cache: Mutex<HashMap<String, (Instant, Fetched)>>,
 }
@@ -55,15 +57,25 @@ impl std::fmt::Debug for DefinitionFetcher {
 
 impl DefinitionFetcher {
     pub(crate) fn new(limits: FetchLimits) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(limits.max_redirects))
-            .timeout(limits.timeout)
-            .build()?;
-        Ok(Self {
-            client,
+        Ok(Self::with_fetcher(
+            SafeFetcher::new(ClientLimits::default())?,
+            limits,
+        ))
+    }
+
+    pub(crate) fn public_only(limits: FetchLimits) -> anyhow::Result<Self> {
+        Ok(Self::with_fetcher(
+            SafeFetcher::public_only(ClientLimits::default())?,
+            limits,
+        ))
+    }
+
+    fn with_fetcher(fetcher: SafeFetcher, limits: FetchLimits) -> Self {
+        Self {
+            fetcher,
             limits,
             cache: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     /// The definition text, or why it could not be fetched (without any of the fetched body).
@@ -102,122 +114,42 @@ impl DefinitionFetcher {
 
     async fn fetch_uncached(&self, url: &str) -> Fetched {
         if !is_remote(url) {
-            return Err("only http and https URLs are fetched".to_string());
+            return Err(NOT_HTTP.to_string());
         }
-        let response = self
-            .client
-            .get(url)
-            .send()
+        let limits = RequestLimits {
+            timeout: self.limits.timeout,
+            max_bytes: self.limits.max_bytes as u64,
+        };
+        self.fetcher
+            .fetch_text(url, limits)
             .await
-            .map_err(|e| format!("cannot fetch the definition: {}", describe(e)))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("fetching the definition answered {status}"));
-        }
-        // Content-Length may be absent or wrong; the bytes are counted as they arrive.
-        let mut body = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|e| format!("cannot read the definition: {}", describe(e)))?;
-            if body.len() + chunk.len() > self.limits.max_bytes {
-                return Err(format!(
-                    "the definition is larger than {} bytes",
-                    self.limits.max_bytes
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        String::from_utf8(body).map_err(|_| "the definition is not UTF-8 text".to_string())
+            .map_err(definition_error)
     }
 }
 
-/// The reason without the URL: its userinfo or query may hold a token, and the reason is
-/// returned to the caller. The causes are kept because reqwest's own message rarely says why.
-fn describe(error: reqwest::Error) -> String {
-    format!("{:#}", anyhow::Error::new(error.without_url()))
-}
-
-#[cfg(test)]
-pub(crate) mod test_server {
-    //! A real HTTP server on a local port, answering each request with a canned response.
-
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    pub(crate) enum Reply {
-        Ok(String),
-        /// A body sent without Content-Length, in pieces, to exceed a size limit.
-        Unsized(usize),
-        RedirectToSelf,
-        Status(u16),
-        Silent,
-    }
-
-    pub(crate) struct TestServer {
-        pub url: String,
-        pub hits: Arc<AtomicUsize>,
-    }
-
-    pub(crate) async fn serve(reply: Reply) -> TestServer {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/wf.yaml", listener.local_addr().unwrap());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
-        let reply = Arc::new(reply);
-        let self_url = url.clone();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                counter.fetch_add(1, Ordering::SeqCst);
-                let reply = reply.clone();
-                let self_url = self_url.clone();
-                tokio::spawn(async move {
-                    let mut request = [0u8; 4096];
-                    let _ = socket.read(&mut request).await;
-                    let head = match reply.as_ref() {
-                        Reply::Ok(body) => format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        ),
-                        Reply::Unsized(_) => {
-                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
-                        }
-                        Reply::RedirectToSelf => format!(
-                            "HTTP/1.1 302 Found\r\nLocation: {self_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        ),
-                        Reply::Status(code) => format!(
-                            "HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        ),
-                        Reply::Silent => {
-                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                            return;
-                        }
-                    };
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    if let Reply::Unsized(size) = reply.as_ref() {
-                        let piece = vec![b'a'; 64 * 1024];
-                        let mut sent = 0;
-                        while sent < *size {
-                            if socket.write_all(&piece).await.is_err() {
-                                return;
-                            }
-                            sent += piece.len();
-                        }
-                    }
-                    let _ = socket.shutdown().await;
-                });
-            }
-        });
-        TestServer { url, hits }
+/// The wording the readiness check has always given, which callers and tests match on.
+fn definition_error(error: FetchError) -> String {
+    match error {
+        FetchError::InvalidUrl => "the definition URL is not valid".to_string(),
+        FetchError::SchemeNotAllowed => NOT_HTTP.to_string(),
+        other @ FetchError::NotAllowed => other.to_string(),
+        FetchError::Send(reason) => format!("cannot fetch the definition: {reason}"),
+        FetchError::Status(status) => format!("fetching the definition answered {status}"),
+        FetchError::Read(reason) => format!("cannot read the definition: {reason}"),
+        FetchError::TooLarge(max) => format!("the definition is larger than {max} bytes"),
+        FetchError::NotText => "the definition is not UTF-8 text".to_string(),
+        other @ (FetchError::SizeMismatch { .. } | FetchError::Io(_)) => {
+            format!("cannot fetch the definition: {other}")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_server::{serve, Reply};
     use super::*;
+    use crate::app::safe_fetch::test_server::{
+        assert_hides_url, closed_port, serve, Reply, SECRET,
+    };
     use std::sync::atomic::Ordering;
 
     fn fetcher(limits: FetchLimits) -> DefinitionFetcher {
@@ -226,7 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_the_definition_and_reuses_it_for_a_while() {
-        let server = serve(Reply::Ok("do: []".to_string())).await;
+        let server = serve(Reply::Bytes(b"do: []".to_vec())).await;
         let fetcher = fetcher(FetchLimits::default());
         assert_eq!(fetcher.fetch(&server.url).await, Ok("do: []".to_string()));
         assert_eq!(fetcher.fetch(&server.url).await, Ok("do: []".to_string()));
@@ -258,17 +190,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_does_not_repeat_the_url() {
-        let port = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let url = format!("http://user:pw-s3cret@127.0.0.1:{port}/wf.yaml?token=q-s3cret");
+        let port = closed_port().await;
+        let url = format!("http://user:pw-{SECRET}@127.0.0.1:{port}/wf.yaml?token=q-{SECRET}");
         let error = fetcher(FetchLimits::default())
             .fetch(&url)
             .await
             .unwrap_err();
         assert!(error.starts_with("cannot fetch the definition"), "{error}");
-        assert!(!error.contains("s3cret"), "{error}");
+        assert_hides_url(&error);
         assert!(error.to_lowercase().contains("connect error"), "{error}");
     }
 
@@ -311,5 +240,18 @@ mod tests {
         let cache = fetcher.cache.lock().unwrap();
         assert_eq!(cache.len(), 2);
         assert!(!cache.contains_key("a"));
+    }
+
+    #[tokio::test]
+    async fn a_public_only_fetcher_does_not_connect_to_a_private_address() {
+        let server = serve(Reply::Bytes(b"do: []".to_vec())).await;
+        let fetcher = DefinitionFetcher::public_only(FetchLimits::default()).unwrap();
+        let by_name = server.url.replace("127.0.0.1", "localhost");
+        for url in [&server.url, &by_name] {
+            let error = fetcher.fetch(url).await.unwrap_err();
+            let refused = FetchError::NotAllowed.to_string();
+            assert!(error.contains(&refused), "{url}: {error}");
+        }
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
     }
 }

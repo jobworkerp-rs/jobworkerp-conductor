@@ -93,6 +93,8 @@ struct UnregisterWorkersArgs {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Before any TLS client (gRPC, Slack, DB, Redis, HTTP) picks a provider.
+    jobworkerp_client::tls::install_default_crypto_provider();
     // Load .env before Args::parse() so clap's env feature can read .env values
     dotenvy::dotenv().ok();
     let args = Args::parse();
@@ -183,10 +185,13 @@ async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + S
 
     // Read before anything starts, so a bad setting stops the start-up.
     let node_registration = app::app::node_registration::NodeRegistrationSettings::from_env()?;
+    let plugin_install = app::app::plugin_install::PluginInstallSettings::from_env()?;
 
     // 1. Initialize App layer (NotificationService is also initialized automatically)
     let repositories = infra::infra::module::RepositoryModule::new_by_env().await;
-    let app_module = app::module::AppModule::new_by_env(repositories, node_registration).await;
+    let app_module =
+        app::module::AppModule::new_by_env(repositories, node_registration, plugin_install).await?;
+    let plugin_maintenance = app_module.plugin_install_app.start_maintenance();
 
     tracing::info!("App layer initialized (NotificationService integrated)");
 
@@ -214,8 +219,13 @@ async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + S
     // start-up instead of surfacing in a background task later.
     let mcp_server = match mcp_server::McpConfig::from_env()? {
         Some(config) => Some(
-            mcp_server::McpServer::bind(config, app_module_arc.server_operation_app.clone())
-                .await?,
+            mcp_server::McpServer::bind(
+                config,
+                app_module_arc.server_operation_app.clone(),
+                app_module_arc.target_readiness_app.clone(),
+                app_module_arc.plugin_install_app.clone(),
+            )
+            .await?,
         ),
         None => None,
     };
@@ -286,18 +296,24 @@ async fn run_db_driven_mode() -> Result<(), Box<dyn std::error::Error + Send + S
         .await
         .expect("Failed to stop EventHandlerServerManager");
 
-    match grpc_server_result {
+    let grpc_result = match grpc_server_result {
         Some(result) => {
             // The gRPC server ended on its own; the MCP server still waits.
             let _ = shutdown_sender.send(true);
-            result??;
+            result
         }
-        None => {
-            grpc_server.await??;
-        }
-    }
-    if let Some(mcp_server) = mcp_server {
-        mcp_server.await??;
+        None => grpc_server.await,
+    };
+    let mcp_result = match mcp_server {
+        Some(mcp_server) => Some(mcp_server.await),
+        None => None,
+    };
+    // Before an error of either server is returned: otherwise this process's plugin
+    // operations would wait for another process to take them as interrupted.
+    plugin_maintenance.stop().await;
+    grpc_result??;
+    if let Some(mcp_result) = mcp_result {
+        mcp_result??;
     }
 
     tracing::info!("DB-driven UI Event Handler stopped");

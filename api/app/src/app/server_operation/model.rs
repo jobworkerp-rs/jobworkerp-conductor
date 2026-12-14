@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-fn decimal_string<S: Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn decimal_string<S: Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(id)
 }
 
@@ -392,7 +392,7 @@ mod tests {
                 .iter()
                 .map(|name| GpuInfo {
                     name: name.to_string(),
-                    memory_total_bytes: None,
+                    ..Default::default()
                 })
                 .collect(),
             labels: labels

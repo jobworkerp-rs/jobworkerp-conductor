@@ -18,6 +18,8 @@ RELEASES_URL=${JOBWORKERP_HOST_RELEASE_URL:-https://github.com/jobworkerp-rs/job
 ATTESTATION_REPO=jobworkerp-rs/jobworkerp-rs
 # The Linux builds link against the glibc of Ubuntu 24.04.
 MIN_GLIBC=2.39
+# The first jobworkerp with PluginService, which --enable-plugin-install needs.
+MIN_PLUGIN_INSTALL_VERSION=0.27
 MEMBERS=(all-in-one LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt)
 UNIT_NAME=jobworkerp.service
 
@@ -48,6 +50,9 @@ jobworkerp:
   --channel-concurrencies N,M  ... and their concurrency; give all three or none
   --env KEY=VALUE            any other jobworkerp setting (repeatable, wins last)
   --env-file PATH            KEY=VALUE lines read before --env (repeatable)
+  --enable-plugin-install    accept plugins the conductor installs (jobworkerp
+                             0.27.0 or later); they are kept in
+                             <prefix>/work/installed-plugins
 
 Installation:
   --version latest|X.Y.Z     jobworkerp release (default: latest)
@@ -62,7 +67,9 @@ Installation:
 
 jobworkerp runs any command a job asks for with the rights of its user; run
 it as a dedicated user (--run-as) unless agents should be able to maintain
-the host.
+the host. A plugin is code jobworkerp loads with the same rights; with
+--enable-plugin-install, anyone who reaches the gRPC port can install one, so
+keep the port on a trusted network.
 EOF
 }
 
@@ -157,6 +164,7 @@ systemd_user=0
 run_as=
 no_start=0
 verify_attestation=0
+plugin_install=0
 
 parse_args() {
   local option value
@@ -175,6 +183,7 @@ parse_args() {
       --user) systemd_user=1 ;;
       --no-start) no_start=1 ;;
       --verify-attestation) verify_attestation=1 ;;
+      --enable-plugin-install) plugin_install=1 ;;
       --*)
         value=${2-}
         case "${option}" in
@@ -252,6 +261,14 @@ validate_args() {
   fi
 }
 
+# check_plugin_install_version: an older jobworkerp would start without
+# PluginService, and the conductor could not install anything.
+check_plugin_install_version() {
+  [[ "${plugin_install}" -eq 1 ]] || return 0
+  version_at_least "${version}" "${MIN_PLUGIN_INSTALL_VERSION}" \
+    || usage_error "--enable-plugin-install needs jobworkerp ${MIN_PLUGIN_INSTALL_VERSION} or later, not ${version}"
+}
+
 # home_dir <XDG directory> <fallback under HOME> <what needs it>: the XDG
 # directory if set, else the fallback; cron and env -i may leave HOME unset.
 home_dir() {
@@ -285,6 +302,12 @@ build_env() {
   set_env STORAGE_TYPE Standalone
   set_env SQLITE_URL "sqlite://${work_dir}/jobworkerp.sqlite3"
   set_env PLUGINS_RUNNER_DIR "${work_dir}/plugins"
+  if [[ "${plugin_install}" -eq 1 ]]; then
+    set_env PLUGIN_INSTALL_ENABLED true
+    # Outside PLUGINS_RUNNER_DIR, as jobworkerp requires: installed plugins
+    # are registered from its records, not by scanning a directory.
+    set_env PLUGIN_INSTALL_DIR "${work_dir}/installed-plugins"
+  fi
   # jobworkerp ignores every LOG_ setting unless both of these are set.
   set_env LOG_USE_JSON false
   set_env LOG_USE_STDOUT true
@@ -323,6 +346,17 @@ build_env() {
     check_value "${env_keys[i]}" "${env_values[i]}"
   done
   check_worker_settings
+  check_plugin_install_dir
+}
+
+# check_plugin_install_dir: --env may move the directory. jobworkerp runs from
+# its work directory and refuses a relative path, and an empty one would only
+# fail once the release is installed, so both are refused here.
+check_plugin_install_dir() {
+  local dir
+  [[ "${plugin_install}" -eq 1 ]] || return 0
+  dir=$(get_env PLUGIN_INSTALL_DIR)
+  [[ "${dir}" == /* ]] || usage_error "PLUGIN_INSTALL_DIR must be an absolute path, got '${dir}'"
 }
 
 # jobworkerp falls back to its defaults for all three WORKER_ settings when
@@ -561,13 +595,22 @@ write_env_file() {
 }
 
 prepare_work_dir() {
-  local work_dir=$1
+  local work_dir=$1 install_dir=
   mkdir -p "${work_dir}/plugins" "${work_dir}/log"
+  # jobworkerp does not start when the directory is missing; --env may have
+  # put it elsewhere.
+  if [[ "${plugin_install}" -eq 1 ]]; then
+    install_dir=$(get_env PLUGIN_INSTALL_DIR)
+    mkdir -p -- "${install_dir}"
+  fi
   # jobworkerp also reads a .env from its working directory and the ones
   # above it; an empty one here keeps settings from elsewhere out.
   [[ -e "${work_dir}/.env" ]] || : >"${work_dir}/.env"
   if [[ -n "${run_as}" ]]; then
     chown -R "${run_as}" "${work_dir}"
+    # The service user writes the plugins there. Only the directory itself: an
+    # existing one given with --env may hold files that are not ours to hand over.
+    [[ -z "${install_dir}" ]] || chown -- "${run_as}" "${install_dir}"
     # The service user must reach all-in-one even when root's umask is 077.
     chmod go+rx "${prefix}" "${prefix}/versions" "${prefix}/versions/${version}"
   fi
@@ -652,9 +695,11 @@ main() {
   validate_systemd
   build_env "${work_dir}"
 
+  # Before anything is created, so that a refused version leaves nothing.
+  resolve_version
+  check_plugin_install_version
   mkdir -p "${prefix}"
   [[ "${systemd}" -eq 0 ]] || before=$(state_fingerprint)
-  resolve_version
   install_version
   prepare_work_dir "${work_dir}"
   write_env_file

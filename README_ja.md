@@ -14,6 +14,7 @@ English: [README.md](README.md)
 - **Worker result handler**: 指定した jobworkerp worker の結果を監視し、後続処理を実行します。
 - **gRPC admin API**: jobworkerp server、handler、scheduler、実行状態を管理します。
 - **MCP server**（任意）: AI agent が登録済みの jobworkerp server を選び、その上で関数を実行できます。
+- **プラグインのインストール**: プラグインのレジストリにある runner のプラグインを、管理 API か MCP から jobworkerp server（0.27.0 以降）に入れます。
 - **DB backed configuration**: ローカル / 単一プロセス構成では SQLite を使い、MySQL 向け build も利用できます。
 
 ## リポジトリ構成
@@ -170,6 +171,7 @@ cargo run --bin conductor-main -- --version
 | `CONDUCTOR_GRPC_URL` | no | 登録される admin worker に保存する conductor gRPC URL。デフォルト: `http://localhost:9090`。 |
 | `MCP_ADDR` | no | MCP server の待ち受けアドレス（例: `127.0.0.1:8000`）。未設定なら MCP server を起動しません。[MCP Server](#mcp-server) を参照。 |
 | `CONDUCTOR_JOIN_TOKEN` / `CONDUCTOR_JOIN_TOKEN_FILE` | no | jobworkerp のノードが自己登録に使う参加用トークン（値か、値を書いたファイル。両方を設定すると起動を止めます）。未設定なら、どのノードも登録できません。[自己登録するノード](#自己登録するノード) を参照。 |
+| `CONDUCTOR_PLUGIN_REGISTRY_URL`、`CONDUCTOR_PLUGIN_FETCH_ALLOW_PRIVATE`、`CONDUCTOR_PLUGIN_MAX_BYTES`、`CONDUCTOR_PLUGIN_WORK_DIR` | no | プラグインのインストール。[プラグインのインストール](#プラグインのインストール) を参照。 |
 | `CONDUCTOR_NODE_HEARTBEAT_INTERVAL_SEC` | no | ノードに求める生存通知の間隔（秒、1〜3600）。ノードは 3 回分の間、生きているとみなします。デフォルト: `30`。 |
 
 ### 設定変更通知
@@ -314,6 +316,13 @@ grpcurl -plaintext -d "$(jq -n --rawfile t settings.toml \
 | `delete_worker` | server から worker を削除します。 |
 | `get_execution` | 実行の状態と結果。 |
 | `cancel_execution` | `wait: false` で投入した実行を中止します。 |
+| `check_readiness` | worker またはワークフロー（URL）を、server ごとに実行できるかを判定します。要る worker、runner、channel（タスクが使うものを含む）がそろっているかを見ます。worker がなければ、それを持つ server を示します。ワークフローの URL は conductor が取得し、取得先は公開のアドレスに限ります（loopback、プライベート、link-local のアドレスには取得しに行かず、proxy も使いません）。何も変えません。 |
+| `sync_worker` | worker を、ある server から別の server へ定義ごと写します（runner の設定も写しますが、中身は見せません）。なければ作り、あれば置き換え、server ごとの結果を返します。worker の channel や runner がない場合と、周期実行の worker は断ります。 |
+| `list_plugins` | プラグインのレジストリにあるプラグインを、版と variant とともに返します（URL は返しません）。 |
+| `check_plugin` | プラグインを指定すると、server ごとに入れられるかと、入る variant を判定します。指定しないと、server ごとに入っているもの、conductor から入れたもの、そのずれを返します。何も変えません。 |
+| `install_plugin` | server にプラグインを入れ始めます（全部か無し）。server ごとの操作の ID を返します。 |
+| `uninstall_plugin` | server からプラグインを外し始めます。その runner を worker が使っている server では断られます。MCP からは強制できません。 |
+| `get_plugin_operation` | プラグインの操作の状態を返します。 |
 
 実行はすべて実行記録（source type `AGENT_OPERATION`。server、関数、引数を含む）として保存され、実行状態の API と管理画面に現れます。runner の設定は記録に残さないので、認証情報は引数ではなく設定か登録済みの worker で渡してください。`get_execution` と `cancel_execution` が扱うのは、MCP から実行したものだけです。無効な server への操作は拒否します。
 
@@ -386,6 +395,7 @@ bash jobworkerp-host.sh --conductor-url http://conductor.lan:9090 \
 - 引数から `<prefix>/jobworkerp.env`（権限 600）を書き（そのほかの jobworkerp の設定は `--env` と `--env-file` で渡します）、その設定だけで jobworkerp を前面で起動します。`--systemd` を付けると代わりに unit を入れ（user unit は `--user`、system unit を動かすユーザーは `--run-as`）、版か設定が変わったときに再起動します。`--no-start` は導入と設定だけを行います。
 - jobworkerp が黙って無視する設定は拒否します。参加用トークンのない `--conductor-url`、`--run-as` のユーザーが読めないトークンファイル、`--default-concurrency`・`--channels`・`--channel-concurrencies` の一部だけの指定です。
 - `--join-token` の値はほかのローカルユーザーが `ps` で見られるので、`--join-token-file` を使ってください。jobworkerp はトークンファイルを起動時に読みます。ファイルのトークンを変えたら、`--systemd` ではスクリプトをもう一度実行してください（サービスを再起動します）。前面で動かしている場合は jobworkerp を起動し直してください。
+- `--enable-plugin-install` を付けると、jobworkerp が gRPC（`PluginService`、jobworkerp 0.27.0 以降。古い `--version` は拒否します）で送られたプラグインを受け付け、`<prefix>/work/installed-plugins` に置きます。プラグインは jobworkerp がそのユーザーの権限でロードするコードで、gRPC のポートに届く人は誰でも送れます。ポートは信頼できるネットワークの中に置いてください。
 - 対応するホストは、glibc 2.39 以降の Linux x86_64/aarch64（Ubuntu 24.04、Debian 13 以降）と macOS arm64 です。すべての引数は `bash jobworkerp-host.sh --help` で確認できます。
 
 jobworkerp は、ジョブが求めるコマンドをそのユーザーの権限で何でも実行します。root で動かすと agent がホストを保守できる代わりに、何でもできてしまいます。そうしたくない場合は、専用のユーザーを `--run-as` で指定してください。
@@ -444,6 +454,26 @@ launchctl bootout gui/$(id -u)/io.jobworkerp.host                               
 ```
 
 設定を変えるときは、`--no-start` とすべての引数を付けてスクリプトを再実行し、agent を再起動してください。`--systemd` と違い、自動では再起動しません。agent はユーザーのログイン時に起動します。ログインなしでマシンの起動時に動かすには、plist を `/Library/LaunchDaemons` に root の所有で置き、`UserName` のキーを足して、`sudo launchctl bootstrap system <plist>` で登録してください。
+
+## プラグインのインストール
+
+conductor は、プラグインのレジストリ（JSON の一覧。既定は公式の一覧）にある runner のプラグインを、受け付ける jobworkerp server に入れます。受け付けるのは、`PLUGIN_INSTALL_ENABLED=true` と `PLUGIN_INSTALL_DIR` を設定した jobworkerp 0.27.0 以降です。`jobworkerp-host.sh --enable-plugin-install`（[ホストで jobworkerp を起動する](#ホストで-jobworkerp-を起動する) を参照）と、[all-in-one イメージ](#all-in-one-イメージ) の `JW_PLUGIN_INSTALL_ENABLED=true` がこれを設定します。プラグインは jobworkerp がその実行ユーザーの権限でロードするコードで、jobworkerp の gRPC のポートには認証がありません。そのポートが信頼できるネットワークの中にある場合だけ有効にしてください。
+
+- **判定**: server ごとに、プラグインを入れられるかを判定します。プラグインの ABI、server のプラットフォームと GPU と variant の要件、プラグインを受け付けるか、standalone か、runner の名前、更新か版を戻すことになるか、を見ます。結果は、互換、警告付きで互換、非互換、判定できない、のいずれかです。
+- **インストール**: conductor がプラグインのファイルを取得し、大きさと SHA-256 を確かめ、展開して各 server に送ります。指定した server の全部に入れるか、どこにも入れないかのどちらかです。1 台でも入れられないか、受け入れていない警告があれば、何も始めずに判定を返します。server ごとに 1 つの操作を作り、裏で進めます。進み具合と結果は DB に残ります。
+- **望む状態**: server ごとに入れた版と variant を記録し、操作が失敗しても残します。server の実際の状態とのずれ（入っていない、版が違う、ロードされていない）を示します。
+- **アンインストール**: その runner を worker か FunctionSet が使っている server では断られます。管理 API からは強制できます。
+
+管理 API は `jobworkerp_conductor.service.PluginService`（`ListCatalog`、`CheckCompatibility`、`Install`、`Uninstall`、`FindServerPluginList`、`FindOperationList`）です。MCP のツールは [MCP Server](#mcp-server) の表にあります。
+
+| 変数 | 説明 |
+| --- | --- |
+| `CONDUCTOR_PLUGIN_REGISTRY_URL` | レジストリの一覧。デフォルト: 公式の一覧。 |
+| `CONDUCTOR_PLUGIN_FETCH_ALLOW_PRIVATE` | `true` にすると、レジストリとプラグインのファイルを、平文の HTTP や、ループバック、プライベート、リンクローカルのアドレスからも取得します（ローカルのネットワークのミラー向け）。デフォルト: `false`（公開のアドレスへの HTTPS だけ）。URL は呼び出し元ではなくレジストリが決めるので、MCP からの呼び出しにも適用されます。 |
+| `CONDUCTOR_PLUGIN_MAX_BYTES` | conductor が取得するプラグインのファイルの上限（圧縮した状態と展開した状態の両方）。デフォルト: 1 GiB。 |
+| `CONDUCTOR_PLUGIN_WORK_DIR` | インストール中のファイルを置く場所。デフォルト: システムの一時ディレクトリの下。 |
+
+不正な値は起動を止めます。応答にもエラーにも、レジストリとファイルの URL は入れません（token が入りうるため）。
 
 ## Slack 設定
 
@@ -569,7 +599,7 @@ docker run -d --name conductor -p 127.0.0.1:9090:9090 \
 | サーバー | 既定値 |
 |---|---|
 | conductor | `GRPC_ADDR=0.0.0.0:9090`、`SQLITE_URL=sqlite:///home/conductor/conductor.sqlite3`、`NOTIFICATION_TYPE=channel`、`MEMORY_CACHE_*`、`RUST_LOG=info`、`LOG_USE_STDOUT=true`、`LOG_USE_JSON=false`、`LOG_FILE_DIR=/tmp/conductor-log`。`JOBWORKERP_URL` と `CONDUCTOR_GRPC_URL` は 2 つの `GRPC_ADDR` から決まります |
-| jobworkerp | `STORAGE_TYPE=Standalone`、`GRPC_ADDR=127.0.0.1:9000`、`SQLITE_URL=sqlite:///home/conductor/jobworkerp/jobworkerp.sqlite3`、`PLUGINS_RUNNER_DIR` と `LD_LIBRARY_PATH` は `/home/conductor/plugins`、`RUST_LOG=info`、`LOG_*` は conductor と同様（`/tmp/jobworkerp-log`） |
+| jobworkerp | `STORAGE_TYPE=Standalone`、`GRPC_ADDR=127.0.0.1:9000`、`SQLITE_URL=sqlite:///home/conductor/jobworkerp/jobworkerp.sqlite3`、`PLUGINS_RUNNER_DIR` と `LD_LIBRARY_PATH` は `/home/conductor/plugins`、`PLUGIN_INSTALL_DIR=/home/conductor/installed-plugins`、`RUST_LOG=info`、`LOG_*` は conductor と同様（`/tmp/jobworkerp-log`） |
 
 | entrypoint の設定 | 既定値 | |
 |---|---|---|
@@ -585,6 +615,7 @@ jobworkerp はコンテナの中のループバックだけで待ち受けるの
 - `docker run IMAGE CMD...` は、環境変数を加工せずに `CMD` を実行します（例: `conductor-main register-workers ...`）。
 - jobworkerp は、`JW_WORKER_DEFAULT_CONCURRENCY`、`JW_WORKER_CHANNELS`、`JW_WORKER_CHANNEL_CONCURRENCIES` の 3 つがすべて揃っていないと、まとめて無視します。`JW_JOB_QUEUE_EXPIRE_JOB_RESULT_SECONDS` と `JW_JOB_QUEUE_FETCH_INTERVAL` も同様です。`/home/conductor/jobworkerp` に `mcp-settings.toml` を置くと、jobworkerp は起動時にそこに書かれた MCP サーバーに接続し、失敗すると起動しません。
 - plugin は `/home/conductor/plugins` に置きます。イメージの arch 向けで、glibc 2.41 以下でビルドした Linux の共有ライブラリが必要です。
+- `JW_PLUGIN_INSTALL_ENABLED=true` を設定すると、jobworkerp が gRPC（`PluginService`）で送られたプラグインを受け付け、`/home/conductor/installed-plugins` に置きます。プラグインは jobworkerp がロードするコードなので、`JW_GRPC_ADDR=0.0.0.0:9000` と一緒に使うと、そのポートに届く人は誰でもコンテナの中でコードを実行できます。
 - ジョブの実行に使うツール（`uv`、Docker CLI、Node.js など）は入っていません。必要な場合は `FROM ghcr.io/jobworkerp-rs/jobworkerp-conductor-all-in-one` で拡張してください。
 - volume には uid 100 が書き込める必要があります（conductor 単体のイメージと同じなので、volume を移し替えられます）。named volume を推奨します。
 - Mac では、Docker Desktop・OrbStack・Colima・Podman のいずれでも、Apple Silicon で `linux/arm64` のイメージがネイティブに動きます。ホスト上のサービス（Ollama など）には `host.docker.internal` で接続します（Linux では `--add-host host.docker.internal:host-gateway` を付けます）。

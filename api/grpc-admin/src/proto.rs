@@ -23,6 +23,11 @@ pub mod jobworkerp_conductor {
         pub type ExecutionStatusSource = data::ExecutionStatusSource;
         pub type WorkerExecution = data::WorkerExecution;
         pub type WorkflowExecution = data::WorkflowExecution;
+        pub type PluginCatalogEntry = data::PluginCatalogEntry;
+        pub type ServerPlugin = data::ServerPlugin;
+        pub type ServerInstalledPlugin = data::ServerInstalledPlugin;
+        pub type PluginOperationId = data::PluginOperationId;
+        pub type PluginOperation = data::PluginOperation;
     }
     pub mod service {
         tonic::include_proto!("jobworkerp_conductor.service");

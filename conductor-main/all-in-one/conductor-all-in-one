@@ -21,6 +21,9 @@ readonly BIN_DIR=${ALL_IN_ONE_BIN_DIR:-/usr/local/bin}
 readonly DATA_DIR=${ALL_IN_ONE_DATA_DIR:-/home/conductor}
 readonly JOBWORKERP_DIR="${DATA_DIR}/jobworkerp"
 readonly PLUGINS_DIR="${DATA_DIR}/plugins"
+# Where plugins installed through jobworkerp's PluginService are kept: in the
+# volume, outside PLUGINS_DIR as jobworkerp requires.
+readonly INSTALLED_PLUGINS_DIR="${DATA_DIR}/installed-plugins"
 readonly CONDUCTOR_DEFAULT_ADDR=0.0.0.0:9090
 readonly JOBWORKERP_DEFAULT_ADDR=127.0.0.1:9000
 # Passed to jobworkerp although they are unprefixed: process basics and the
@@ -107,6 +110,9 @@ set_conductor_env() {
   default_env MEMORY_CACHE_NUM_COUNTERS 12960
   default_env MEMORY_CACHE_MAX_COST 1000000
   default_env MEMORY_CACHE_USE_METRICS false
+  # Plugin files conductor fetches before sending them to jobworkerp can be
+  # hundreds of MB; /tmp in a container is often small.
+  default_env CONDUCTOR_PLUGIN_WORK_DIR "${DATA_DIR}/plugin-work"
   # Without RUST_LOG only errors are logged; LOG_USE_STDOUT and LOG_USE_JSON
   # must both be set or every LOG_ setting is ignored. Log files stay out of
   # the data volume: their names change with the container IP.
@@ -152,6 +158,9 @@ build_split_env() {
   jobworkerp_default PLUGINS_RUNNER_DIR "${PLUGINS_DIR}"
   # Lets plugins ship the shared libraries they link next to them.
   jobworkerp_default LD_LIBRARY_PATH "${PLUGINS_DIR}"
+  # Set even while installing is off (JW_PLUGIN_INSTALL_ENABLED): jobworkerp
+  # then still keeps the files left there out of its plugin scan.
+  jobworkerp_default PLUGIN_INSTALL_DIR "${INSTALLED_PLUGINS_DIR}"
   jobworkerp_default RUST_LOG info
   jobworkerp_default LOG_USE_STDOUT true
   jobworkerp_default LOG_USE_JSON false
@@ -288,7 +297,7 @@ run() {
   require_seconds ALL_IN_ONE_STARTUP_TIMEOUT_SEC "${startup_timeout}"
   require_seconds ALL_IN_ONE_STOP_TIMEOUT_SEC "${stop_timeout}"
 
-  if ! mkdir -p "${JOBWORKERP_DIR}" "${PLUGINS_DIR}" 2>/dev/null \
+  if ! mkdir -p "${JOBWORKERP_DIR}" "${PLUGINS_DIR}" "${INSTALLED_PLUGINS_DIR}" 2>/dev/null \
     || [[ ! -w "${DATA_DIR}" || ! -w "${JOBWORKERP_DIR}" ]]; then
     log "the data directory ${DATA_DIR} is not writable by $(id -un 2>/dev/null || id -u);" \
       "mount a volume the container user can write"

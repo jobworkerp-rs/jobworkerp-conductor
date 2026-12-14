@@ -7,14 +7,13 @@ use crate::proto::jobworkerp_conductor::service::{
     WorkerSummary,
 };
 use crate::service::error_handle::handle_error;
+use crate::service::no_unset_ids;
 use app::app::target_readiness::{
     self as model, CheckRequest, CheckTarget, SyncRequest, TargetReadinessApp,
-    TargetReadinessAppImpl, MAX_DEFINITION_BYTES,
+    TargetReadinessAppImpl,
 };
 use command_utils::trace::Tracing;
 use debug_stub_derive::DebugStub;
-use proto::jobworkerp_conductor::data::JobworkerpServerId;
-use shared::validation::{validate_args, validate_cron_scheduler_servers};
 use std::fmt::Debug;
 use std::sync::Arc;
 use tonic::Response;
@@ -58,10 +57,9 @@ impl<T: TargetReadinessGrpc + Tracing + Send + Debug + Sync + 'static> TargetRea
     }
 }
 
+/// The shape of the request is checked by the app, for every interface alike; only the
+/// protobuf defaults that mean "not set" are left to check here.
 fn to_sync_request(request: SyncWorkerRequest) -> Result<SyncRequest, String> {
-    if request.worker_name.trim().is_empty() {
-        return Err("worker_name must not be empty".to_string());
-    }
     let source = request
         .source_server_id
         .filter(|id| id.value != 0)
@@ -91,66 +89,26 @@ fn to_sync_result(result: model::SyncResult) -> SyncWorkerResult {
     }
 }
 
-/// Id 0 is the protobuf default, so it means a server id that was not set.
-fn no_unset_ids<'a>(
-    ids: impl IntoIterator<Item = &'a JobworkerpServerId>,
-    field: &str,
-) -> Result<(), String> {
-    match ids.into_iter().any(|id| id.value == 0) {
-        true => Err(format!("{field} must not contain an unset server id")),
-        false => Ok(()),
-    }
-}
-
 fn to_check_request(request: CheckReadinessRequest) -> Result<CheckRequest, String> {
-    let target = match request.target {
-        Some(check_readiness_request::Target::Worker(worker)) => {
-            if worker.worker_name.trim().is_empty() {
-                return Err("worker_name must not be empty".to_string());
-            }
-            CheckTarget::Worker {
-                name: worker.worker_name,
-            }
-        }
-        Some(check_readiness_request::Target::Workflow(workflow)) => {
-            if workflow.workflow_url.trim().is_empty() {
-                return Err("workflow_url must not be empty".to_string());
-            }
-            CheckTarget::WorkflowUrl {
-                url: workflow.workflow_url,
-                channel: workflow.channel,
-            }
-        }
-        Some(check_readiness_request::Target::InlineWorkflow(inline)) => {
-            if inline.definition.trim().is_empty() {
-                return Err("definition must not be empty".to_string());
-            }
-            if inline.definition.len() > MAX_DEFINITION_BYTES {
-                return Err(format!(
-                    "definition must be at most {MAX_DEFINITION_BYTES} bytes"
-                ));
-            }
-            CheckTarget::InlineWorkflow {
-                definition: inline.definition,
-                channel: inline.channel,
-            }
-        }
-        None => return Err("target is required".to_string()),
+    let target = match request.target.ok_or("target is required")? {
+        check_readiness_request::Target::Worker(worker) => CheckTarget::Worker {
+            name: worker.worker_name,
+        },
+        check_readiness_request::Target::Workflow(workflow) => CheckTarget::WorkflowUrl {
+            url: workflow.workflow_url,
+            channel: workflow.channel,
+        },
+        check_readiness_request::Target::InlineWorkflow(inline) => CheckTarget::InlineWorkflow {
+            definition: inline.definition,
+            channel: inline.channel,
+        },
     };
-    validate_cron_scheduler_servers(&request.server_ids)?;
     no_unset_ids(&request.server_ids, "server_ids")?;
     no_unset_ids(
         &request.source_candidate_server_ids,
         "source_candidate_server_ids",
     )?;
     no_unset_ids(&request.reference_server_id, "reference_server_id")?;
-    if request.source_candidate_server_ids.len() > shared::validation::MAX_CRON_SCHEDULER_SERVERS {
-        return Err(format!(
-            "at most {} source candidate servers can be specified",
-            shared::validation::MAX_CRON_SCHEDULER_SERVERS
-        ));
-    }
-    validate_args(&request.args).map_err(|e| e.to_string())?;
     Ok(CheckRequest {
         target,
         server_ids: request.server_ids,
@@ -378,44 +336,41 @@ mod tests {
     }
 
     #[test]
-    fn the_server_list_is_checked_like_a_schedules() {
-        assert!(to_check_request(worker_request("w", &[])).is_err());
-        assert!(to_check_request(worker_request("w", &[1, 1])).is_err());
-        let many: Vec<i64> = (1..=33).collect();
-        assert!(to_check_request(worker_request("w", &many)).is_err());
+    fn a_missing_target_is_refused() {
         let mut request = worker_request("w", &[1]);
-        request.source_candidate_server_ids = ids(&many);
+        request.target = None;
         assert!(to_check_request(request).is_err());
     }
 
     #[test]
-    fn an_empty_or_oversized_target_is_refused() {
-        assert!(to_check_request(worker_request(" ", &[1])).is_err());
+    fn workflow_targets_keep_their_channel() {
         let mut request = worker_request("w", &[1]);
-        request.target = None;
-        assert!(to_check_request(request.clone()).is_err());
         request.target = Some(check_readiness_request::Target::Workflow(
             WorkflowExecution {
-                workflow_url: String::new(),
-                channel: None,
-            },
-        ));
-        assert!(to_check_request(request.clone()).is_err());
-        request.target = Some(check_readiness_request::Target::InlineWorkflow(
-            InlineWorkflow {
-                definition: "x".repeat(MAX_DEFINITION_BYTES + 1),
-                channel: None,
-            },
-        ));
-        assert!(to_check_request(request.clone()).is_err());
-        request.target = Some(check_readiness_request::Target::InlineWorkflow(
-            InlineWorkflow {
-                definition: "do: []".to_string(),
+                workflow_url: "https://x/w.yaml".to_string(),
                 channel: Some("llm".to_string()),
             },
         ));
-        request.args = Some("x".repeat(65537));
-        assert!(to_check_request(request).is_err());
+        assert_eq!(
+            to_check_request(request.clone()).unwrap().target,
+            CheckTarget::WorkflowUrl {
+                url: "https://x/w.yaml".to_string(),
+                channel: Some("llm".to_string()),
+            }
+        );
+        request.target = Some(check_readiness_request::Target::InlineWorkflow(
+            InlineWorkflow {
+                definition: "do: []".to_string(),
+                channel: None,
+            },
+        ));
+        assert_eq!(
+            to_check_request(request).unwrap().target,
+            CheckTarget::InlineWorkflow {
+                definition: "do: []".to_string(),
+                channel: None,
+            }
+        );
     }
 
     fn sync_request(source: i64, targets: &[i64]) -> SyncWorkerRequest {
@@ -429,16 +384,12 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_request_needs_a_worker_and_set_ids() {
+    fn a_sync_request_needs_set_ids() {
         let request = to_sync_request(sync_request(1, &[2, 3])).unwrap();
         assert_eq!(request.source_server_id, JobworkerpServerId { value: 1 });
         assert_eq!(request.target_server_ids, ids(&[2, 3]));
         assert!(request.accept_settings_schema_difference);
         assert!(!request.allow_runner_change);
-
-        let mut nameless = sync_request(1, &[2]);
-        nameless.worker_name = " ".to_string();
-        assert!(to_sync_request(nameless).is_err());
         assert!(to_sync_request(sync_request(0, &[2])).is_err());
         assert!(to_sync_request(sync_request(1, &[2, 0])).is_err());
     }

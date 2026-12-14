@@ -3,6 +3,7 @@
 
 use super::model::{RetryPolicySummary, WorkerSummary};
 use super::requirements::WorkerFacts;
+use crate::app::hex::hex;
 use command_utils::protobuf::ProtobufDescriptor;
 use hmac::{Hmac, KeyInit, Mac};
 use jobworkerp_client::jobworkerp::data::{
@@ -32,11 +33,7 @@ pub(crate) fn digest(key: &[u8; 32], parts: &[&[u8]]) -> String {
         mac.update(&(part.len() as u64).to_be_bytes());
         mac.update(part);
     }
-    mac.finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&mac.finalize().into_bytes())
 }
 
 /// Equal settings get equal digests: decoded values hash as their JSON (serde_json sorts object
@@ -152,10 +149,9 @@ mod tests {
         assert!(!digest.contains("secret"));
         // A plain SHA-256 of the same JSON would let a guess be checked offline.
         use sha2::Digest;
-        let plain: String = Sha256::digest(json!({"api_key": "secret"}).to_string().as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let plain = hex(&Sha256::digest(
+            json!({"api_key": "secret"}).to_string().as_bytes(),
+        ));
         assert_ne!(digest, plain);
     }
 

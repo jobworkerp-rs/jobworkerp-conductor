@@ -1,7 +1,9 @@
 //! The request and the report of a readiness check, independent of the gRPC types (the service
-//! protos are generated only in grpc-admin).
+//! protos are generated only in grpc-admin). The parts without server ids also serialize to the
+//! JSON of the report by name (see `named`).
 
 use proto::jobworkerp_conductor::data::JobworkerpServerId;
+use serde::Serialize;
 
 /// What a setting runs, as it would be saved.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +31,8 @@ pub struct CheckRequest {
     pub source_candidate_server_ids: Vec<JobworkerpServerId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReadinessState {
     Ready,
     HasWarnings,
@@ -39,7 +42,8 @@ pub enum ReadinessState {
     Deleted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IssueCode {
     WorkerMissing,
     RunnerMissing,
@@ -50,14 +54,16 @@ pub enum IssueCode {
     ChannelsUnreported,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Severity {
     Error,
     Warning,
     Info,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IssueOrigin {
     /// The worker or runner the setting runs.
     Target,
@@ -69,7 +75,8 @@ pub enum IssueOrigin {
     WorkflowTask,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkerField {
     RunnerName,
     RunnerSettings,
@@ -123,9 +130,9 @@ impl IssueCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChannelStat {
-    /// Empty for the default channel.
+    /// Empty for the default channel (`[default]` in the report by name).
     pub name: String,
     pub is_default: bool,
     pub concurrency: u32,
@@ -133,7 +140,7 @@ pub struct ChannelStat {
     pub active_instances: i32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RetryPolicySummary {
     pub kind: String,
     pub interval: u32,
@@ -143,7 +150,7 @@ pub struct RetryPolicySummary {
 }
 
 /// A worker without its runner settings, which may hold secrets.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WorkerSummary {
     pub runner_name: String,
     pub channel: Option<String>,
@@ -172,7 +179,8 @@ pub struct ServerReadiness {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DependencyKind {
     Worker,
     Runner,
@@ -180,20 +188,21 @@ pub enum DependencyKind {
     Workflow,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct UnresolvedDependency {
     pub kind: DependencyKind,
     pub task_path: String,
     pub expression: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NoticeCode {
     LocalWorkflowPath,
     DefinitionUnavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct TargetNotice {
     pub code: NoticeCode,
     pub detail: Option<String>,
@@ -217,7 +226,8 @@ pub struct SyncRequest {
     pub allow_runner_change: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncOutcome {
     Created,
     Updated,

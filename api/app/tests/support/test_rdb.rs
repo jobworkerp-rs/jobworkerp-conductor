@@ -37,7 +37,9 @@ pub async fn clean_test_tables(pool: &RdbPool) {
          DELETE FROM `cron_scheduler_server`;
          DELETE FROM `jobworkerp_server`;
          DELETE FROM `jobworkerp_node`;
-         DELETE FROM `jobworkerp_node_registrar`;"
+         DELETE FROM `jobworkerp_node_registrar`;
+         DELETE FROM `jobworkerp_server_plugin`;
+         DELETE FROM `plugin_operation`;"
             .to_string(),
     ))
     .execute(pool)
@@ -56,6 +58,8 @@ pub async fn clean_test_tables(pool: &RdbPool) {
             "jobworkerp_server",
             "jobworkerp_node",
             "jobworkerp_node_registrar",
+            "jobworkerp_server_plugin",
+            "plugin_operation",
         ],
     )
     .await;

@@ -7,6 +7,8 @@
 
 #[path = "support/conductor_process.rs"]
 mod conductor_process;
+#[path = "../../api/app/tests/support/plugin_registry_server.rs"]
+mod plugin_registry_server;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -15,6 +17,8 @@ use conductor_process::{
     all_in_one_binary, free_port, local_addr, poll_until, send_signal, server_data, ChildGuard,
     ConductorProcess, JobworkerpProcess,
 };
+use plugin_registry_server::{RegistryServer, Release, PLUGIN_ID, RUNNER_NAME};
+use proto::jobworkerp_conductor::data::JobworkerpServerData;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -22,15 +26,22 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ServiceExt;
 use serde_json::{json, Value};
 
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 16] = [
     "cancel_execution",
+    "check_plugin",
+    "check_readiness",
     "delete_worker",
     "execute_function",
     "get_execution",
     "get_function",
+    "get_plugin_operation",
     "get_server",
+    "install_plugin",
     "list_functions",
+    "list_plugins",
     "list_servers",
+    "sync_worker",
+    "uninstall_plugin",
     "upsert_worker",
 ];
 const LISTENING_LOG: &str = "MCP server listening on";
@@ -74,10 +85,15 @@ impl McpConductor {
     }
 
     async fn register(&mut self, name: &str, port: u16) {
+        self.register_data(server_data(name, &port.to_string()))
+            .await;
+    }
+
+    async fn register_data(&mut self, data: JobworkerpServerData) {
         self.conductor
             .admin_client()
             .await
-            .create(server_data(name, &port.to_string()))
+            .create(data)
             .await
             .expect("register the jobworkerp server");
     }
@@ -247,6 +263,55 @@ async fn servers_are_listed_and_failures_are_reported_as_tool_errors() {
         let error = rejected["error"].as_str().unwrap();
         assert!(error.contains(expected), "{tool}: {error}");
     }
+
+    // The readiness of a server that does not answer is a result to read, not an error.
+    let readiness = call_ok(
+        &client,
+        "check_readiness",
+        json!({"servers": ["down"], "worker": "w"}),
+    )
+    .await;
+    let row = &readiness["servers"][0];
+    assert_eq!(row["server"], "down", "{readiness}");
+    assert_eq!(row["state"], "unreachable", "{readiness}");
+    assert!(
+        row["server_id"].is_string() && row["error"].is_string(),
+        "{readiness}"
+    );
+    for (tool, arguments, expected) in [
+        (
+            "check_readiness",
+            json!({"servers": ["down", "nowhere"], "worker": "w"}),
+            "server 'nowhere' is not registered",
+        ),
+        (
+            "check_readiness",
+            json!({"servers": ["down"]}),
+            "give exactly one of worker and workflow_url",
+        ),
+        (
+            "check_readiness",
+            json!({"servers": ["down", "down"], "worker": "w"}),
+            "server 'down' is given more than once in servers",
+        ),
+        (
+            "sync_worker",
+            json!({"worker": "w", "source": "down", "servers": ["down"]}),
+            "the source server cannot be a target",
+        ),
+    ] {
+        let rejected = call_err(&client, tool, arguments).await;
+        assert_eq!(rejected["error"], expected, "{tool}");
+    }
+    // The source must answer before anything is copied.
+    mcp.register("down-too", free_port()).await;
+    let unreachable = call_err(
+        &client,
+        "sync_worker",
+        json!({"worker": "w", "source": "down", "servers": ["down-too"]}),
+    )
+    .await;
+    assert!(unreachable["error"].is_string(), "{unreachable}");
 
     // A tool that does not exist is a protocol error.
     let error = try_call(&client, "no_such_tool", json!({}))
@@ -546,6 +611,131 @@ async fn an_agent_picks_a_host_and_runs_commands_on_it() {
     client.cancel().await.unwrap();
 }
 
+/// The row of one server in an answer that lists `servers` by name.
+fn server_row<'a>(answer: &'a Value, name: &str) -> &'a Value {
+    answer["servers"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["server"] == name))
+        .unwrap_or_else(|| panic!("{name} in {answer}"))
+}
+
+#[tokio::test]
+#[ignore = "needs a jobworkerp all-in-one binary (TEST_JOBWORKERP_ALL_IN_ONE_BIN)"]
+async fn an_agent_checks_a_host_and_copies_a_worker_to_it() {
+    // jobworkerp ignores the channel settings unless all three are given.
+    let a = JobworkerpProcess::spawn_with_env(
+        &all_in_one_binary(),
+        &[
+            ("WORKER_DEFAULT_CONCURRENCY", "1"),
+            ("WORKER_CHANNELS", "gpu"),
+            ("WORKER_CHANNEL_CONCURRENCIES", "1"),
+        ],
+    );
+    let b = JobworkerpProcess::spawn(&all_in_one_binary());
+    let mut mcp = McpConductor::spawn(&[]);
+    mcp.register("host-a", a.port()).await;
+    mcp.register("host-b", b.port()).await;
+    let client = mcp.client().await;
+    for (name, channel) in [("shell", None), ("gpu-shell", Some("gpu"))] {
+        let registered = call_ok(
+            &client,
+            "upsert_worker",
+            json!({
+                "servers": ["host-a"], "runner_name": "COMMAND", "name": name,
+                "channel": channel,
+            }),
+        )
+        .await;
+        assert_eq!(registered["results"][0]["success"], true, "{registered}");
+    }
+
+    // host-b lacks the worker, and the report says where to copy it from.
+    let report = call_ok(
+        &client,
+        "check_readiness",
+        json!({"servers": ["host-a", "host-b"], "worker": "shell"}),
+    )
+    .await;
+    assert_eq!(report["reference_server"], "host-a", "{report}");
+    assert_eq!(server_row(&report, "host-a")["state"], "ready", "{report}");
+    let on_b = server_row(&report, "host-b");
+    assert_eq!(on_b["state"], "not_ready", "{report}");
+    assert_eq!(on_b["issues"][0]["code"], "worker_missing", "{report}");
+    assert_eq!(
+        on_b["issues"][0]["available_on"],
+        json!(["host-a"]),
+        "{report}"
+    );
+    assert!(on_b["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|channel| channel["name"] == "[default]"));
+
+    // Copied, it is ready there and runs there.
+    let copied = call_ok(
+        &client,
+        "sync_worker",
+        json!({"worker": "shell", "source": "host-a", "servers": ["host-b"]}),
+    )
+    .await;
+    assert_eq!(copied["results"][0]["server"], "host-b", "{copied}");
+    assert_eq!(copied["results"][0]["outcome"], "created", "{copied}");
+    let report = call_ok(
+        &client,
+        "check_readiness",
+        json!({"servers": ["host-b"], "worker": "shell", "reference_server": "host-a"}),
+    )
+    .await;
+    assert_eq!(server_row(&report, "host-b")["state"], "ready", "{report}");
+    let ran = call_ok(
+        &client,
+        "execute_function",
+        json!({
+            "server": "host-b", "kind": "worker", "name": "shell",
+            "arguments": {"command": "sh", "args": ["-c", "echo copied-to-b"]},
+        }),
+    )
+    .await;
+    assert_eq!(ran["state"], "succeeded", "{ran}");
+    assert!(ran["output"].to_string().contains("copied-to-b"), "{ran}");
+    let again = call_ok(
+        &client,
+        "sync_worker",
+        json!({"worker": "shell", "source": "host-a", "servers": ["host-b"]}),
+    )
+    .await;
+    assert_eq!(again["results"][0]["outcome"], "unchanged", "{again}");
+
+    // Judged alone, host-b still learns where the worker is when told where to look.
+    let report = call_ok(
+        &client,
+        "check_readiness",
+        json!({"servers": ["host-b"], "worker": "gpu-shell", "source_candidates": ["host-a"]}),
+    )
+    .await;
+    let on_b = server_row(&report, "host-b");
+    assert_eq!(on_b["issues"][0]["code"], "worker_missing", "{report}");
+    assert_eq!(
+        on_b["issues"][0]["available_on"],
+        json!(["host-a"]),
+        "{report}"
+    );
+
+    // host-b has no gpu channel, so the copy is refused and reported as a tool error.
+    let refused = call_err(
+        &client,
+        "sync_worker",
+        json!({"worker": "gpu-shell", "source": "host-a", "servers": ["host-b"]}),
+    )
+    .await;
+    let result = &refused["results"][0];
+    assert_eq!(result["outcome"], "refused", "{refused}");
+    assert_eq!(result["issues"][0]["code"], "channel_missing", "{refused}");
+    assert_eq!(result["issues"][0]["subject"], "gpu", "{refused}");
+    client.cancel().await.unwrap();
+}
+
 /// The servers listed by `list_servers`, polled until `done` holds.
 async fn wait_for_servers(client: &McpClient, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -771,4 +961,214 @@ async fn a_node_started_by_the_host_script_registers_itself_and_runs_jobs() {
         "jobworkerp did not stop cleanly: {status:?}\n{}",
         std::fs::read_to_string(node.workspace.path().join("script.out")).unwrap_or_default()
     );
+}
+
+/// A conductor reading the plugin registry `registry` serves over plain HTTP on 127.0.0.1.
+fn plugin_conductor(registry: &RegistryServer, work: &tempfile::TempDir) -> McpConductor {
+    McpConductor::spawn(&[
+        ("CONDUCTOR_PLUGIN_REGISTRY_URL", &registry.url),
+        ("CONDUCTOR_PLUGIN_FETCH_ALLOW_PRIVATE", "true"),
+        ("CONDUCTOR_PLUGIN_WORK_DIR", work.path().to_str().unwrap()),
+    ])
+}
+
+#[tokio::test]
+async fn the_plugin_tools_refuse_what_an_agent_may_not_ask_for() {
+    let release = Release::fake("p");
+    let registry = RegistryServer::start(&[("1.0.0", &release)], None).await;
+    let work = tempfile::TempDir::new().unwrap();
+    let mut mcp = plugin_conductor(&registry, &work);
+    mcp.register_data(JobworkerpServerData {
+        enabled: false,
+        ..server_data("off", &free_port().to_string())
+    })
+    .await;
+    mcp.register("down", free_port()).await;
+    let client = mcp.client().await;
+
+    // The registry is listed without the URLs it gives.
+    let listed = call_ok(&client, "list_plugins", json!({})).await;
+    assert_eq!(listed["plugins"][0]["id"], PLUGIN_ID, "{listed}");
+    assert!(!listed.to_string().contains("127.0.0.1"), "{listed}");
+
+    // Where the file comes from and a forced removal are not the agent's to say.
+    for (tool, arguments, expected) in [
+        (
+            "install_plugin",
+            json!({"plugin": PLUGIN_ID, "servers": ["off"], "url": "http://x/p.so"}),
+            "unknown field `url`",
+        ),
+        (
+            "uninstall_plugin",
+            json!({"plugin": PLUGIN_ID, "servers": ["off"], "force": true}),
+            "unknown field `force`",
+        ),
+        (
+            "check_plugin",
+            json!({"plugin": PLUGIN_ID, "servers": ["off", "nowhere"]}),
+            "server 'nowhere' is not registered",
+        ),
+        (
+            "uninstall_plugin",
+            json!({"plugin": PLUGIN_ID, "servers": ["off"]}),
+            "is disabled",
+        ),
+        (
+            "get_plugin_operation",
+            json!({"operation_ids": ["abc"]}),
+            "operation id 'abc' is not an id",
+        ),
+    ] {
+        let rejected = call_err(&client, tool, arguments).await;
+        let error = rejected["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{tool}: {error}");
+    }
+
+    // A disabled server is judged as one, and nothing starts on it.
+    let judged = call_ok(
+        &client,
+        "check_plugin",
+        json!({"plugin": PLUGIN_ID, "servers": ["off"]}),
+    )
+    .await;
+    let off = server_row(&judged, "off");
+    assert_eq!(off["verdict"], "incompatible", "{judged}");
+    assert_eq!(off["issues"][0]["code"], "server_disabled", "{judged}");
+    assert!(off["server_id"].is_string(), "{judged}");
+    let refused = call_err(
+        &client,
+        "install_plugin",
+        json!({"plugin": PLUGIN_ID, "servers": ["off"], "accept_warnings": true}),
+    )
+    .await;
+    assert_eq!(refused["started"], false, "{refused}");
+    assert_eq!(refused["operations"], json!([]), "{refused}");
+
+    // Without a plugin, every server's state; nothing was recorded.
+    let state = call_ok(&client, "check_plugin", json!({})).await;
+    assert_eq!(server_row(&state, "off")["enabled"], false, "{state}");
+    let down = server_row(&state, "down");
+    assert_eq!(down["reachable"], false, "{state}");
+    assert!(down["error"].is_string(), "{state}");
+    assert_eq!(down["last_operations"], json!([]), "{state}");
+    let unknown = call_ok(
+        &client,
+        "get_plugin_operation",
+        json!({"operation_ids": ["1"]}),
+    )
+    .await;
+    assert_eq!(unknown["not_found"], json!(["1"]), "{unknown}");
+    client.cancel().await.unwrap();
+}
+
+/// Polls a plugin operation until it has finished, failing when it did not succeed.
+async fn wait_for_operation(client: &McpClient, operation_id: &Value) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let listed = call_ok(
+            client,
+            "get_plugin_operation",
+            json!({"operation_ids": [operation_id]}),
+        )
+        .await;
+        let operation = listed["operations"][0].clone();
+        match operation["status"].as_str() {
+            Some("succeeded") => return operation,
+            Some("pending" | "running") => {}
+            _ => panic!("the operation did not succeed: {listed}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the operation never finished: {listed}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a jobworkerp all-in-one binary that installs plugins (0.27.0 or later) and the test plugins"]
+async fn an_agent_installs_a_plugin_and_removes_it() {
+    let installed_dir = tempfile::TempDir::new().unwrap();
+    let host = JobworkerpProcess::spawn_with_env(
+        &all_in_one_binary(),
+        &[
+            ("PLUGIN_INSTALL_ENABLED", "true"),
+            ("PLUGIN_INSTALL_DIR", installed_dir.path().to_str().unwrap()),
+        ],
+    );
+    let release = Release::of("v1");
+    let registry = RegistryServer::start(&[("1.0.0", &release)], None).await;
+    let work = tempfile::TempDir::new().unwrap();
+    let mut mcp = plugin_conductor(&registry, &work);
+    mcp.register("host", host.port()).await;
+    let client = mcp.client().await;
+
+    let judged = call_ok(
+        &client,
+        "check_plugin",
+        json!({"plugin": PLUGIN_ID, "servers": ["host"]}),
+    )
+    .await;
+    assert_eq!(judged["version"], "1.0.0", "{judged}");
+    let row = server_row(&judged, "host");
+    assert_eq!(row["verdict"], "compatible", "{judged}");
+    assert_eq!(row["variant"], "cpu", "{judged}");
+
+    let started = call_ok(
+        &client,
+        "install_plugin",
+        json!({"plugin": PLUGIN_ID, "servers": ["host"]}),
+    )
+    .await;
+    assert_eq!(started["started"], true, "{started}");
+    assert_eq!(started["operations"][0]["server"], "host", "{started}");
+    let installed = wait_for_operation(&client, &started["operations"][0]["operation_id"]).await;
+    assert_eq!(installed["action"], "install", "{installed}");
+    assert_eq!(installed["source"], "agent", "{installed}");
+    assert_eq!(
+        installed["bytes_done"], installed["bytes_total"],
+        "{installed}"
+    );
+
+    // The runner is there to run, and the server has what was wanted.
+    let functions = call_ok(&client, "list_functions", json!({"server": "host"})).await;
+    assert!(functions.to_string().contains(RUNNER_NAME), "{functions}");
+    let state = call_ok(&client, "check_plugin", json!({"servers": ["host"]})).await;
+    let row = server_row(&state, "host");
+    assert_eq!(row["reachable"], true, "{state}");
+    assert_eq!(row["drift"], json!([]), "{state}");
+    assert_eq!(row["desired"][0]["version"], "1.0.0", "{state}");
+    let entry = row["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plugin_id"] == PLUGIN_ID)
+        .unwrap_or_else(|| panic!("{state}"));
+    assert_eq!(entry["state"], "loaded", "{state}");
+    assert_eq!(row["last_operations"][0]["status"], "succeeded", "{state}");
+
+    // Installing it again is judged as already there.
+    let again = call_ok(
+        &client,
+        "check_plugin",
+        json!({"plugin": PLUGIN_ID, "servers": ["host"]}),
+    )
+    .await;
+    let codes = server_row(&again, "host")["issues"].to_string();
+    assert!(codes.contains("already_installed"), "{again}");
+
+    let removing = call_ok(
+        &client,
+        "uninstall_plugin",
+        json!({"plugin": PLUGIN_ID, "servers": ["host"]}),
+    )
+    .await;
+    let removed = wait_for_operation(&client, &removing["operations"][0]["operation_id"]).await;
+    assert_eq!(removed["action"], "uninstall", "{removed}");
+    let state = call_ok(&client, "check_plugin", json!({"servers": ["host"]})).await;
+    let row = server_row(&state, "host");
+    assert_eq!(row["desired"], json!([]), "{state}");
+    assert_eq!(row["drift"], json!([]), "{state}");
+    assert!(!row["installed"].to_string().contains(PLUGIN_ID), "{state}");
+    client.cancel().await.unwrap();
 }

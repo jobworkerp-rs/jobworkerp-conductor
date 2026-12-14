@@ -34,12 +34,6 @@ once_cell = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-rustls = { workspace = true, default-features = false, features = [
-    "ring",
-    "logging",
-    "std",
-    "tls12",
-] }
 rsb_derive = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -64,6 +58,9 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-client-reqwest",
 ] }
 tempfile = "3"
+# The plugin registry the plugin install tests serve (tests/support/plugin_registry_server.rs).
+lzma-rust2 = { workspace = true, features = ["encoder"] }
+sha2 = { workspace = true }
 
 #[build-dependencies]
 #prost-build = { workspace = true }

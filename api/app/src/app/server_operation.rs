@@ -8,7 +8,10 @@ mod model;
 mod remote;
 
 pub use error::error_message;
-pub(crate) use error::{failed_precondition, invalid_argument, not_found, runtime_error};
+pub(crate) use error::{
+    failed_precondition, invalid_argument, not_found, not_registered, runtime_error,
+};
+pub(crate) use model::decimal_string;
 pub use model::{
     ChannelInfo, ExecuteRequest, ExecuteTarget, ExecutionReport, ExecutionState, FunctionDetail,
     FunctionKind, FunctionSummary, HostInfo, HostStatus, HostsSummary, InstanceChannel,
@@ -16,7 +19,8 @@ pub use model::{
     UpsertWorkerRequest, WorkerInstanceInfo, DEFAULT_WAIT_TIMEOUT_SEC,
 };
 pub(crate) use remote::{
-    is_default_channel, json_or_text, Connection, OperableServer, DEFAULT_CHANNEL_LABEL,
+    display_channel, is_default_channel, json_or_text, locate, Connection, Located, OperableServer,
+    DEFAULT_CHANNEL_LABEL,
 };
 
 use crate::app::execution_status::{ExecutionStatusApp, ExecutionStatusAppImpl};
@@ -204,7 +208,7 @@ impl ServerOperationAppImpl {
             .jobworkerp_server_repository()
             .find_by_name(server)
             .await?
-            .ok_or_else(|| not_found(format!("server '{server}' is not registered")))?;
+            .ok_or_else(|| not_registered(server))?;
         let id = id.context("jobworkerp server id is missing")?;
         let data = data.context("jobworkerp server data is missing")?;
         if !data.enabled {

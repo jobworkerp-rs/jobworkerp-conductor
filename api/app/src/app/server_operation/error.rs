@@ -9,6 +9,11 @@ pub(crate) fn not_found(message: String) -> anyhow::Error {
     anyhow!(UiEventHandlerError::NotFound(message))
 }
 
+/// The same words wherever a caller names a server that does not exist.
+pub(crate) fn not_registered(server: &str) -> anyhow::Error {
+    not_found(format!("server '{server}' is not registered"))
+}
+
 pub(crate) fn invalid_argument(message: String) -> anyhow::Error {
     anyhow!(UiEventHandlerError::InvalidArgument(message))
 }
@@ -49,6 +54,7 @@ pub fn error_message(error: &anyhow::Error) -> String {
         Some(
             UiEventHandlerError::RuntimeError(message)
             | UiEventHandlerError::NotFound(message)
+            | UiEventHandlerError::InvalidArgument(message)
             | UiEventHandlerError::FailedPrecondition(message)
             | UiEventHandlerError::ParseError(message),
         ) => message.clone(),
@@ -63,6 +69,7 @@ mod tests {
     #[test]
     fn the_message_of_an_app_error_is_shown_without_its_type() {
         assert_eq!(error_message(&not_found("gone".to_string())), "gone");
+        assert_eq!(error_message(&invalid_argument("bad".to_string())), "bad");
         assert_eq!(
             error_message(&remote_error("a", "the call", "boom")),
             "the call failed on server 'a': boom"

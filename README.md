@@ -20,6 +20,8 @@ Japanese: [README_ja.md](README_ja.md)
   execution status.
 - **MCP server** (optional) lets an AI agent pick a registered jobworkerp
   server and run functions on it.
+- **Plugin installation** installs runner plugins from a plugin registry on
+  jobworkerp servers (0.27.0 or later), through the admin API or MCP.
 - **Database-backed configuration** uses SQLite for local/single-process setups
   and can be built for MySQL.
 
@@ -203,6 +205,7 @@ changing the conductor address, run `unregister-workers` before `bootstrap`.
 | `CONDUCTOR_GRPC_URL` | no | Public conductor gRPC URL stored in registered admin workers. Default: `http://localhost:9090`. |
 | `MCP_ADDR` | no | Listen address of the MCP server, for example `127.0.0.1:8000`. Unset: the MCP server is not started. See [MCP Server](#mcp-server). |
 | `CONDUCTOR_JOIN_TOKEN` / `CONDUCTOR_JOIN_TOKEN_FILE` | no | Join token that jobworkerp nodes register themselves with (the value, or a file holding it; setting both stops the start-up). Unset: no node can register. See [Nodes that register themselves](#nodes-that-register-themselves). |
+| `CONDUCTOR_PLUGIN_REGISTRY_URL`, `CONDUCTOR_PLUGIN_FETCH_ALLOW_PRIVATE`, `CONDUCTOR_PLUGIN_MAX_BYTES`, `CONDUCTOR_PLUGIN_WORK_DIR` | no | Plugin installation. See [Installing Plugins](#installing-plugins). |
 | `CONDUCTOR_NODE_HEARTBEAT_INTERVAL_SEC` | no | Seconds between the heartbeats nodes are asked to send. 1 to 3600. A node counts as alive for three intervals. Default: `30`. |
 
 ### Notification Mode
@@ -401,6 +404,13 @@ start it.
 | `delete_worker` | Delete a worker from a server. |
 | `get_execution` | State and result of an execution. |
 | `cancel_execution` | Cancel an execution queued with `wait: false`. |
+| `check_readiness` | Per server, whether a worker or a workflow (by URL) can run there: the workers, runners and channels it needs, including those its tasks use. A missing worker lists the servers that have it. A workflow URL is fetched by conductor, from public addresses only (not loopback, private or link-local ones, and not through a proxy). Nothing is changed. |
+| `sync_worker` | Copy a worker from one server to others with its whole definition (settings included, not shown), creating it or replacing theirs; reports per server, and refuses where the worker's channel or runner is missing or the worker runs periodically. |
+| `list_plugins` | The plugins of the plugin registry, with their versions and variants (no URLs). |
+| `check_plugin` | With a plugin: per server, whether it can be installed and which variant would be. Without: what each server has installed, what was installed through conductor, and where they differ. Nothing is changed. |
+| `install_plugin` | Start installing a plugin on servers (all or none); returns an operation id per server. |
+| `uninstall_plugin` | Start removing a plugin from servers; refused on a server where workers use its runner. There is no forced removal through MCP. |
+| `get_plugin_operation` | State of plugin operations. |
 
 Every execution is stored as an execution record (source type
 `AGENT_OPERATION`, with the server, function, and arguments) and appears in
@@ -513,6 +523,11 @@ bash jobworkerp-host.sh --conductor-url http://conductor.lan:9090 \
   can see in `ps`. jobworkerp reads the token file when it starts: after
   changing the token in it, run the script again with `--systemd` (it restarts
   the service), or restart jobworkerp in the foreground.
+- `--enable-plugin-install` lets jobworkerp accept plugins sent over gRPC
+  (`PluginService`, jobworkerp 0.27.0 or later; an older `--version` is
+  refused) and keeps them in `<prefix>/work/installed-plugins`. A plugin is
+  code jobworkerp loads with the rights of its user, and anyone who reaches
+  the gRPC port can send one, so keep the port on a trusted network.
 - Supported hosts: Linux x86_64/aarch64 with glibc 2.39 or later (Ubuntu
   24.04, Debian 13) and macOS arm64. Run `bash jobworkerp-host.sh --help` for
   every option.
@@ -596,6 +611,50 @@ option, then restart the agent: unlike `--systemd`, nothing restarts it for
 you. An agent starts when the user logs in; to start at boot without a login,
 put the plist in `/Library/LaunchDaemons` (owned by root) with a `UserName`
 key, and use `sudo launchctl bootstrap system <plist>`.
+
+## Installing Plugins
+
+conductor installs runner plugins listed in a plugin registry (a JSON index;
+by default the official one) on jobworkerp servers that accept them: jobworkerp
+0.27.0 or later with `PLUGIN_INSTALL_ENABLED=true` and `PLUGIN_INSTALL_DIR`.
+`jobworkerp-host.sh --enable-plugin-install` (see
+[Starting jobworkerp on a host](#starting-jobworkerp-on-a-host)) and
+`JW_PLUGIN_INSTALL_ENABLED=true` in the [all-in-one image](#all-in-one-image)
+set these. A plugin is code jobworkerp loads with the rights of its user, and
+jobworkerp's gRPC port has no authentication: enable it only where that port
+is on a trusted network.
+
+- **Check.** For each server, conductor judges whether the plugin can be
+  installed: the plugin ABI, the server's platform and GPU against the
+  variants, whether the server accepts plugins and is standalone, the runner
+  name, and whether it would be an upgrade or a downgrade. Each server is
+  compatible, compatible with warnings, incompatible, or undetermined.
+- **Install.** conductor fetches the plugin file, checks its size and SHA-256,
+  decompresses it and sends it to each server. An install covers all the
+  servers asked for or none: when one cannot take it, or has warnings that
+  were not accepted, nothing starts and the judgment is returned. Each server
+  gets one operation, carried out in the background; its progress and result
+  are kept in the database.
+- **Desired state.** conductor records which version and variant was
+  installed on each server, keeps it when an operation fails, and reports
+  where a server differs from it (missing, a different version, or not
+  loaded).
+- **Uninstall.** A server refuses it while workers or function sets use the
+  runner, unless forced through the admin API.
+
+The admin API is `jobworkerp_conductor.service.PluginService` (`ListCatalog`,
+`CheckCompatibility`, `Install`, `Uninstall`, `FindServerPluginList`,
+`FindOperationList`); the MCP tools are listed under [MCP Server](#mcp-server).
+
+| Variable | Description |
+| --- | --- |
+| `CONDUCTOR_PLUGIN_REGISTRY_URL` | The registry index. Default: the official registry. |
+| `CONDUCTOR_PLUGIN_FETCH_ALLOW_PRIVATE` | `true` lets conductor fetch the registry and plugin files over plain HTTP and from loopback, private and link-local addresses, for a mirror on the local network. Default: `false` (HTTPS to public addresses only). This applies to MCP calls as well, because the URLs come from the registry, not from the caller. |
+| `CONDUCTOR_PLUGIN_MAX_BYTES` | The largest plugin file conductor fetches, compressed or decompressed. Default: 1 GiB. |
+| `CONDUCTOR_PLUGIN_WORK_DIR` | Where plugin files are kept while they are installed. Default: a directory under the system's temporary directory. |
+
+Invalid values stop the start-up. Neither responses nor errors contain the
+registry's or the files' URLs, which may carry a token.
 
 ## Slack Setup
 
@@ -764,7 +823,7 @@ below can be changed only through the environment.
 | Server | Defaults |
 |---|---|
 | conductor | `GRPC_ADDR=0.0.0.0:9090`, `SQLITE_URL=sqlite:///home/conductor/conductor.sqlite3`, `NOTIFICATION_TYPE=channel`, `MEMORY_CACHE_*`, `RUST_LOG=info`, `LOG_USE_STDOUT=true`, `LOG_USE_JSON=false`, `LOG_FILE_DIR=/tmp/conductor-log`; `JOBWORKERP_URL` and `CONDUCTOR_GRPC_URL` follow the two `GRPC_ADDR`s |
-| jobworkerp | `STORAGE_TYPE=Standalone`, `GRPC_ADDR=127.0.0.1:9000`, `SQLITE_URL=sqlite:///home/conductor/jobworkerp/jobworkerp.sqlite3`, `PLUGINS_RUNNER_DIR` and `LD_LIBRARY_PATH` = `/home/conductor/plugins`, `RUST_LOG=info`, `LOG_*` as for conductor (`/tmp/jobworkerp-log`) |
+| jobworkerp | `STORAGE_TYPE=Standalone`, `GRPC_ADDR=127.0.0.1:9000`, `SQLITE_URL=sqlite:///home/conductor/jobworkerp/jobworkerp.sqlite3`, `PLUGINS_RUNNER_DIR` and `LD_LIBRARY_PATH` = `/home/conductor/plugins`, `PLUGIN_INSTALL_DIR=/home/conductor/installed-plugins`, `RUST_LOG=info`, `LOG_*` as for conductor (`/tmp/jobworkerp-log`) |
 
 | Entrypoint setting | Default | |
 |---|---|---|
@@ -790,6 +849,10 @@ Other notes:
   connect to the MCP servers it lists at startup, and a failing one stops it.
 - Plugins go in `/home/conductor/plugins` and must be Linux shared objects for
   the image's architecture built against glibc 2.41 or older.
+- `JW_PLUGIN_INSTALL_ENABLED=true` lets jobworkerp accept plugins sent over
+  gRPC (`PluginService`) into `/home/conductor/installed-plugins`. A plugin is
+  code jobworkerp loads, so together with `JW_GRPC_ADDR=0.0.0.0:9000` anyone
+  who reaches that port can run code in the container.
 - The image contains no tools for jobs such as `uv`, the Docker CLI or Node.js.
   Build on it with `FROM ghcr.io/jobworkerp-rs/jobworkerp-conductor-all-in-one`
   to add them.
