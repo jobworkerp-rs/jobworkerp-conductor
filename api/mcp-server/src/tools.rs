@@ -300,8 +300,8 @@ pub fn definitions() -> Vec<Tool> {
             LIST_PLUGINS,
             "List the plugins of the plugin registry conductor reads: id, runner name, \
              description, license and versions (newest first) with their ABI, whether withdrawn \
-             (yanked) and their variants (platform target, GPU requirement, size, or \
-             unsupported). Warnings name registry items that were skipped.",
+             (yanked) and their variants (platform target, GPU requirement with the CUDA runtime \
+             it links, x86-64 CPU level, size, or unsupported). Warnings name registry items that were skipped.",
             object(
                 json!({"refresh": flag("Read the registry again instead of the cached copy")}),
                 &[],
@@ -312,8 +312,8 @@ pub fn definitions() -> Vec<Tool> {
             "With plugin: judge per server whether the plugin can be installed. Each server is \
              compatible, compatible_with_warnings, incompatible or undetermined, with the \
              variant that would be installed, issues (such as abi_mismatch, \
-             no_variant_for_target, install_disabled, runner_name_taken, upgrade, downgrade, \
-             runner_in_use), what the server has of the plugin, what was installed through \
+             no_variant_for_target, install_disabled, runner_name_taken, cpu_level_too_low, \
+             cuda_runtime_missing, upgrade, downgrade, runner_in_use), what the server has of the plugin, what was installed through \
              conductor (desired) and the last operation. Without plugin: what each server has \
              installed, what is desired there, where they differ (drift: missing, different, \
              not_loaded) and the last operation per plugin; all servers when servers is \
@@ -347,7 +347,9 @@ pub fn definitions() -> Vec<Tool> {
                     "servers": servers("Names of the servers to install on", true),
                     "accept_warnings": flag(
                         "Install even where the judgment has warnings (such as no NVIDIA GPU \
-                         seen, or a withdrawn version). Default false"
+                         seen, or a withdrawn version). Do not accept cpu_level_unverified \
+                         without asking the user: on a CPU below the level the plugin crashes \
+                         the worker process. Default false"
                     ),
                 }),
                 &["plugin", "servers"],

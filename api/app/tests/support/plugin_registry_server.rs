@@ -86,6 +86,13 @@ impl RegistryServer {
     pub async fn start(releases: &[(&str, &Release)], hold: Option<&str>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        // Every x86_64 CPU a test runs on meets v2: declaring it has the install go through the
+        // CPU level the server reports.
+        let requires = if std::env::consts::ARCH == "x86_64" {
+            json!({ "x86_64_level": "v2" })
+        } else {
+            json!({})
+        };
         let versions: Vec<_> = releases
             .iter()
             .map(|(version, release)| {
@@ -96,7 +103,7 @@ impl RegistryServer {
                     "variants": [{
                         "name": "cpu",
                         "target": format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
-                        "requires": {},
+                        "requires": requires,
                         "asset": release.file,
                         "url": format!("{base}/{}", release.file),
                         "compression": "xz",

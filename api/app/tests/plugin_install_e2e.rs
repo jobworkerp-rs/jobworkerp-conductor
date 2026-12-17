@@ -1,6 +1,6 @@
 //! Installing a test plugin from a local registry on real jobworkerp all-in-one servers.
 //!
-//! Run with `TEST_JOBWORKERP_ALL_IN_ONE_BIN=<all-in-one 0.27.0 or later>` after building the
+//! Run with `TEST_JOBWORKERP_ALL_IN_ONE_BIN=<all-in-one 0.28.0 or later>` after building the
 //! test plugins:
 //!
 //! ```sh
@@ -109,7 +109,7 @@ async fn status(app: &PluginInstallAppImpl, server: i64) -> ServerPluginStatus {
 }
 
 #[test]
-#[ignore = "needs TEST_JOBWORKERP_ALL_IN_ONE_BIN (jobworkerp all-in-one 0.27.0+) and the built test plugins"]
+#[ignore = "needs TEST_JOBWORKERP_ALL_IN_ONE_BIN (jobworkerp all-in-one 0.28.0+) and the built test plugins"]
 fn a_plugin_is_installed_upgraded_and_removed_on_the_servers_that_accept_it() {
     run(async {
         let h = setup().await;
@@ -252,7 +252,7 @@ fn a_plugin_is_installed_upgraded_and_removed_on_the_servers_that_accept_it() {
 }
 
 #[test]
-#[ignore = "needs TEST_JOBWORKERP_ALL_IN_ONE_BIN (jobworkerp all-in-one 0.27.0+) and the built test plugins"]
+#[ignore = "needs TEST_JOBWORKERP_ALL_IN_ONE_BIN (jobworkerp all-in-one 0.28.0+) and the built test plugins"]
 fn a_server_gone_during_an_install_fails_it_and_stays_wanted() {
     run(async {
         let h = setup().await;

@@ -58,6 +58,9 @@ pub(crate) fn probe_of(
         },
         max_bytes: c.max_file_bytes,
         free_bytes: c.free_bytes,
+        // Every x86_64 CPU is at level 1 or above: a 0 says nothing.
+        x86_64_level: c.x86_64_level.filter(|level| *level > 0),
+        cuda_libraries: c.cuda_libraries.map(|libraries| libraries.loadable),
     })
 }
 
@@ -162,8 +165,11 @@ pub(crate) fn installed_view(entry: &InstalledPlugin) -> ServerInstalledPlugin {
 mod tests {
     use super::*;
     use crate::app::server_operation::HostInfo;
-    use jobworkerp_client::jobworkerp::data::{GpuInfo, PluginAbiVersion, PluginArtifact};
+    use jobworkerp_client::jobworkerp::data::{
+        CudaLibraries, GpuInfo, PluginAbiVersion, PluginArtifact,
+    };
 
+    /// As a jobworkerp before 0.28.0 answers: no CPU level, no CUDA libraries.
     fn capabilities(enabled: bool, reason: Option<i32>) -> PluginInstallCapabilities {
         PluginInstallCapabilities {
             enabled,
@@ -172,6 +178,15 @@ mod tests {
             abi: Some(PluginAbiVersion { major: 1, minor: 1 }),
             max_file_bytes: 1 << 30,
             free_bytes: Some(5 << 30),
+            x86_64_level: None,
+            cuda_libraries: None,
+        }
+    }
+
+    fn probed(answer: PluginInstallCapabilities) -> Capabilities {
+        match probe_of(Ok(answer)) {
+            ServerProbe::Capabilities(c) => c,
+            other => panic!("unexpected {other:?}"),
         }
     }
 
@@ -193,8 +208,38 @@ mod tests {
                 abi: AbiVersion { major: 1, minor: 1 },
                 max_bytes: 1 << 30,
                 free_bytes: Some(5 << 30),
+                x86_64_level: None,
+                cuda_libraries: None,
             })
         );
+    }
+
+    #[test]
+    fn the_cpu_level_and_the_cuda_libraries_are_read_when_reported() {
+        let reported = probed(PluginInstallCapabilities {
+            x86_64_level: Some(3),
+            cuda_libraries: Some(CudaLibraries {
+                loadable: vec!["libcudart.so.13".to_string()],
+            }),
+            ..capabilities(true, None)
+        });
+        assert_eq!(reported.x86_64_level, Some(3));
+        assert_eq!(
+            reported.cuda_libraries,
+            Some(vec!["libcudart.so.13".to_string()])
+        );
+        // Probed and none found is not the same as not probed.
+        let none_found = probed(PluginInstallCapabilities {
+            cuda_libraries: Some(CudaLibraries { loadable: vec![] }),
+            ..capabilities(true, None)
+        });
+        assert_eq!(none_found.cuda_libraries, Some(vec![]));
+        // No x86_64 CPU is below level 1: a 0 is no report.
+        let zero = probed(PluginInstallCapabilities {
+            x86_64_level: Some(0),
+            ..capabilities(true, None)
+        });
+        assert_eq!(zero.x86_64_level, None);
     }
 
     #[test]

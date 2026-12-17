@@ -116,6 +116,16 @@ enum PluginIssueCode {
   PLUGIN_ISSUE_CODE_DOWNGRADE = 25;
   PLUGIN_ISSUE_CODE_VARIANT_CHANGE = 26;
   PLUGIN_ISSUE_CODE_NOT_IN_REGISTRY = 27;
+  // The server's CPU is below the x86-64 level the variant is built for.
+  PLUGIN_ISSUE_CODE_CPU_LEVEL_TOO_LOW = 28;
+  // The variant needs an x86-64 level, and the server does not report its CPU's
+  // (jobworkerp before 0.28.0). On a CPU below it the plugin crashes the worker.
+  PLUGIN_ISSUE_CODE_CPU_LEVEL_UNVERIFIED = 29;
+  // The server cannot load every CUDA runtime library the variant links.
+  PLUGIN_ISSUE_CODE_CUDA_RUNTIME_MISSING = 30;
+  // The variant links a CUDA runtime, and the server does not report the CUDA
+  // libraries it can load (jobworkerp before 0.28.0).
+  PLUGIN_ISSUE_CODE_CUDA_RUNTIME_UNVERIFIED = 31;
 }
 
 message PluginCompatibilityIssue {

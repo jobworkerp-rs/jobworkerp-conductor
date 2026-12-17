@@ -459,7 +459,7 @@ launchctl bootout gui/$(id -u)/io.jobworkerp.host                               
 
 conductor は、プラグインのレジストリ（JSON の一覧。既定は公式の一覧）にある runner のプラグインを、受け付ける jobworkerp server に入れます。受け付けるのは、`PLUGIN_INSTALL_ENABLED=true` と `PLUGIN_INSTALL_DIR` を設定した jobworkerp 0.27.0 以降です。`jobworkerp-host.sh --enable-plugin-install`（[ホストで jobworkerp を起動する](#ホストで-jobworkerp-を起動する) を参照）と、[all-in-one イメージ](#all-in-one-イメージ) の `JW_PLUGIN_INSTALL_ENABLED=true` がこれを設定します。プラグインは jobworkerp がその実行ユーザーの権限でロードするコードで、jobworkerp の gRPC のポートには認証がありません。そのポートが信頼できるネットワークの中にある場合だけ有効にしてください。
 
-- **判定**: server ごとに、プラグインを入れられるかを判定します。プラグインの ABI、server のプラットフォームと GPU と variant の要件、プラグインを受け付けるか、standalone か、runner の名前、更新か版を戻すことになるか、を見ます。結果は、互換、警告付きで互換、非互換、判定できない、のいずれかです。
+- **判定**: server ごとに、プラグインを入れられるかを判定します。プラグインの ABI、server のプラットフォームと GPU と variant の要件、プラグインを受け付けるか、standalone か、runner の名前、更新か版を戻すことになるか、を見ます。結果は、互換、警告付きで互換、非互換、判定できない、のいずれかです。jobworkerp 0.28.0 以降は、CPU の x86-64 の level と、ロードできる CUDA のライブラリも報告します。CPU より高い level 向けにビルドした variant（worker が落ちます）と、CUDA の runtime のライブラリが足りない variant は選びません。それより古い jobworkerp ではこれらを確かめられないので、そうした variant は警告を受け入れたときだけ入れます。
 - **インストール**: conductor がプラグインのファイルを取得し、大きさと SHA-256 を確かめ、展開して各 server に送ります。指定した server の全部に入れるか、どこにも入れないかのどちらかです。1 台でも入れられないか、受け入れていない警告があれば、何も始めずに判定を返します。server ごとに 1 つの操作を作り、裏で進めます。進み具合と結果は DB に残ります。
 - **望む状態**: server ごとに入れた版と variant を記録し、操作が失敗しても残します。server の実際の状態とのずれ（入っていない、版が違う、ロードされていない）を示します。
 - **アンインストール**: その runner を worker か FunctionSet が使っている server では断られます。管理 API からは強制できます。

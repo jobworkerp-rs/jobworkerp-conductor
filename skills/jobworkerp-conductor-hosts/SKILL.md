@@ -128,7 +128,10 @@ optional version and variant, and the hosts.
    `undetermined` hosts cannot take it (for example `install_disabled`: the
    host's jobworkerp does not accept plugins), and `compatible_with_warnings`
    needs `accept_warnings: true`, which you pass only after the user agreed to
-   the warnings.
+   the warnings. `cpu_level_unverified` means the host's jobworkerp (before
+   0.28.0) does not report its CPU level: if the CPU is below the level the
+   plugin is built for, the plugin crashes the worker process. Say so when you
+   ask, and suggest updating jobworkerp on the host.
 2. Ask the user (see Destructive operations), then `install_plugin`. If any
    host is refused, nothing starts and the result is an error with the
    judgment.

@@ -136,7 +136,7 @@ checksum = "d301b3b94cb4b2f23d7917810addbbaff90738e0ca2be692bd027e70d7e0330c"
 
 [[package]]
 name = "app"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "conductor-main"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "app",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "jobworkerp-client"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",

@@ -629,6 +629,11 @@ is on a trusted network.
   variants, whether the server accepts plugins and is standalone, the runner
   name, and whether it would be an upgrade or a downgrade. Each server is
   compatible, compatible with warnings, incompatible, or undetermined.
+  jobworkerp 0.28.0 and later also report the x86-64 level of the CPU and the
+  CUDA libraries they can load: a variant built for a higher level than the CPU
+  (which would crash the worker), or one whose CUDA runtime libraries are
+  missing, is not chosen. With an older jobworkerp these cannot be checked:
+  such a variant is installed only when its warning is accepted.
 - **Install.** conductor fetches the plugin file, checks its size and SHA-256,
   decompresses it and sends it to each server. An install covers all the
   servers asked for or none: when one cannot take it, or has warnings that

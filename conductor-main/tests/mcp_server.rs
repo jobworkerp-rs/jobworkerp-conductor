@@ -1086,7 +1086,7 @@ async fn wait_for_operation(client: &McpClient, operation_id: &Value) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "needs a jobworkerp all-in-one binary that installs plugins (0.27.0 or later) and the test plugins"]
+#[ignore = "needs a jobworkerp all-in-one binary that installs plugins (0.28.0 or later) and the test plugins"]
 async fn an_agent_installs_a_plugin_and_removes_it() {
     let installed_dir = tempfile::TempDir::new().unwrap();
     let host = JobworkerpProcess::spawn_with_env(

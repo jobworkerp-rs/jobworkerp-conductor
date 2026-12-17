@@ -9,7 +9,7 @@
 use super::model::{
     AbiVersion, Accelerator, AcceleratorType, Artifact, Catalog, CatalogPlugin, CatalogVariant,
     CatalogVersion, Compression, ComputeCapability, DottedVersion, Requirements, Trust,
-    UsableVariant, Warning, WarningCode,
+    UsableVariant, Warning, WarningCode, X86Level,
 };
 use super::settings::PluginInstallSettings;
 use crate::app::safe_fetch::{FetchError, RequestLimits, SafeFetcher};
@@ -56,9 +56,15 @@ static ASSET: LazyLock<Regex> =
 static SHA256: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 static FILE_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\.(so|dylib)$").unwrap());
+static CUDA_RUNTIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[1-9][0-9]*$").unwrap());
 
-const ACCELERATOR_KEYS: [&str; 3] = ["type", "min_compute_capability", "min_driver_version"];
-const REQUIRES_KEYS: [&str; 1] = ["min_macos"];
+const ACCELERATOR_KEYS: [&str; 4] = [
+    "type",
+    "min_compute_capability",
+    "min_driver_version",
+    "cuda_runtime",
+];
+const REQUIRES_KEYS: [&str; 2] = ["min_macos", "x86_64_level"];
 const NVIDIA_CUDA: &str = "nvidia_cuda";
 const XZ: &str = "xz";
 
@@ -371,7 +377,9 @@ fn read_yanked(
 
 /// Whether a variant asks for anything this conductor does not know: an unknown key or value
 /// in `compression`, `accelerator` or `requires`. Malformed known values are not unknown; they
-/// make the variant invalid when it is read.
+/// make the variant invalid when it is read. An x86-64 level is a name, not a number, so any
+/// other name is one this conductor does not know (a higher level, or `v1`, which the registry
+/// does not write).
 fn has_unknown_requirement(object: &Map<String, Value>) -> bool {
     let unknown_compression = string(object, "compression").is_some_and(|c| c != XZ);
     let unknown_keys = |key: &str, known: &[&str]| {
@@ -379,15 +387,20 @@ fn has_unknown_requirement(object: &Map<String, Value>) -> bool {
             .and_then(Value::as_object)
             .is_some_and(|m| m.keys().any(|k| !known.contains(&k.as_str())))
     };
-    let unknown_accelerator_type = optional(object, "accelerator")
-        .and_then(Value::as_object)
-        .and_then(|m| m.get("type"))
-        .and_then(Value::as_str)
-        .is_some_and(|t| t != NVIDIA_CUDA);
+    let nested_string = |section: &str, key: &str| {
+        optional(object, section)
+            .and_then(Value::as_object)
+            .and_then(|m| string(m, key))
+    };
+    let unknown_accelerator_type =
+        nested_string("accelerator", "type").is_some_and(|t| t != NVIDIA_CUDA);
+    let unknown_x86_64_level = nested_string("requires", "x86_64_level")
+        .is_some_and(|level| X86Level::parse(level).is_none());
     unknown_compression
         || unknown_keys("accelerator", &ACCELERATOR_KEYS)
         || unknown_accelerator_type
         || unknown_keys("requires", &REQUIRES_KEYS)
+        || unknown_x86_64_level
 }
 
 fn read_variant(
@@ -460,6 +473,17 @@ fn read_accelerator(object: &Map<String, Value>) -> Result<Option<Accelerator>, 
             DottedVersion::parse,
             INVALID,
         )?,
+        cuda_runtime: optional_parsed(
+            accelerator,
+            "cuda_runtime",
+            |text| {
+                CUDA_RUNTIME
+                    .is_match(text)
+                    .then(|| text.parse().ok())
+                    .flatten()
+            },
+            INVALID,
+        )?,
     }))
 }
 
@@ -471,6 +495,7 @@ fn read_requires(object: &Map<String, Value>) -> Result<Requirements, &'static s
     let requires = value.as_object().ok_or(INVALID)?;
     Ok(Requirements {
         min_macos: optional_parsed(requires, "min_macos", DottedVersion::parse, INVALID)?,
+        x86_64_level: optional_parsed(requires, "x86_64_level", X86Level::parse, INVALID)?,
     })
 }
 
@@ -805,6 +830,11 @@ mod tests {
                 json!({"type": "nvidia_cuda", "min_vram": "8G"}),
             ),
             with(base(), "requires", json!({"min_glibc": "2.39"})),
+            // Levels this conductor does not know: the baseline is no requirement, and a level
+            // above v4 would be one of a newer format.
+            with(base(), "requires", json!({"x86_64_level": "v1"})),
+            with(base(), "requires", json!({"x86_64_level": "v5"})),
+            with(base(), "requires", json!({"x86_64_level": "x86-64-v3"})),
             with(base(), "compression", json!("zstd")),
             // Only the name and the target are checked: the rules for files may change with
             // the requirement that is unknown here.
@@ -883,6 +913,27 @@ mod tests {
             ),
             with(base(), "requires", json!([])),
             with(base(), "requires", json!({"min_macos": 14})),
+            with(base(), "requires", json!({"x86_64_level": 3})),
+            with(
+                base(),
+                "accelerator",
+                json!({"type": "nvidia_cuda", "cuda_runtime": 13}),
+            ),
+            with(
+                base(),
+                "accelerator",
+                json!({"type": "nvidia_cuda", "cuda_runtime": "13.0"}),
+            ),
+            with(
+                base(),
+                "accelerator",
+                json!({"type": "nvidia_cuda", "cuda_runtime": "013"}),
+            ),
+            with(
+                base(),
+                "accelerator",
+                json!({"type": "nvidia_cuda", "cuda_runtime": "0"}),
+            ),
             with(base(), "url", json!("not a url")),
         ];
         for case in cases {
@@ -902,6 +953,37 @@ mod tests {
             assert_eq!(warnings[0].plugin_id.as_deref(), Some("whisper"));
             assert_eq!(warnings[0].version.as_deref(), Some("0.3.0"));
         }
+    }
+
+    #[test]
+    fn a_cpu_level_and_a_cuda_runtime_are_read() {
+        let mut cuda = variant("cuda13", LINUX, "0.3.0");
+        cuda["requires"] = json!({"x86_64_level": "v3"});
+        cuda["accelerator"] = json!({"type": "nvidia_cuda", "cuda_runtime": "13"});
+        let (variant_read, warnings) = one_variant(cuda, Trust::Official);
+        let usable = variant_read.unwrap().usable.unwrap();
+        assert_eq!(usable.requires.x86_64_level, Some(X86Level::V3));
+        assert_eq!(usable.accelerator.unwrap().cuda_runtime, Some(13));
+        assert_eq!(warnings, vec![]);
+
+        for (text, level) in [("v2", X86Level::V2), ("v4", X86Level::V4)] {
+            let value = with(
+                variant("cpu", LINUX, "0.3.0"),
+                "requires",
+                json!({ "x86_64_level": text }),
+            );
+            let read_level = one_variant(value, Trust::Official)
+                .0
+                .and_then(|v| v.usable)
+                .and_then(|u| u.requires.x86_64_level);
+            assert_eq!(read_level, Some(level), "{text}");
+        }
+        // Left out, both are None.
+        let plain = one_variant(variant("cpu", LINUX, "0.3.0"), Trust::Official)
+            .0
+            .and_then(|v| v.usable)
+            .unwrap();
+        assert_eq!(plain.requires.x86_64_level, None);
     }
 
     #[test]

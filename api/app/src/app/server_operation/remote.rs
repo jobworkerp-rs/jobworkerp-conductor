@@ -855,4 +855,49 @@ mod tests {
     fn plain_text_output_is_kept_as_a_string() {
         assert_eq!(json_or_text("hello"), Value::String("hello".to_string()));
     }
+
+    /// A queued job's arguments are encoded here, so the arguments message has to be the
+    /// worker's own even when its proto imports `google.protobuf.Struct`, as the MCP runner's
+    /// does for a tool input with an object without properties.
+    #[test]
+    fn queued_arguments_with_a_struct_field_are_encoded_as_the_workers_message() {
+        use command_utils::protobuf::ProtobufDescriptor;
+        use jobworkerp_client::jobworkerp::data::{MethodProtoMap, MethodSchema, RunnerData};
+
+        let runner = RunnerData {
+            method_proto_map: Some(MethodProtoMap {
+                schemas: [(
+                    "run".to_string(),
+                    MethodSchema {
+                        args_proto: r#"
+                            syntax = "proto3";
+                            import "google/protobuf/struct.proto";
+                            message RunArgs {
+                                string server = 1;
+                                google.protobuf.Struct arguments = 2;
+                            }
+                        "#
+                        .to_string(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            }),
+            ..Default::default()
+        };
+        let descriptor = JobworkerpProto::parse_job_args_schema_descriptor(&runner, None)
+            .unwrap()
+            .expect("an arguments message");
+        assert_eq!(descriptor.full_name(), "RunArgs");
+
+        let arguments = json!({"server": "web-1", "arguments": {"path": "/tmp", "depth": 2.0}});
+        let bytes =
+            JobworkerpProto::json_value_to_message(descriptor.clone(), &arguments, true, false)
+                .unwrap();
+        let decoded = ProtobufDescriptor::get_message_from_bytes(descriptor, &bytes).unwrap();
+        assert_eq!(
+            ProtobufDescriptor::message_to_json_value(&decoded).unwrap(),
+            arguments
+        );
+    }
 }

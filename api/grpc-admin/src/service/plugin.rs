@@ -230,8 +230,10 @@ fn to_variant(variant: &CatalogVariant) -> PluginCatalogVariant {
             } as i32,
             min_compute_capability: a.min_compute_capability.map(|c| c.to_string()),
             min_driver_version: a.min_driver_version.as_ref().map(|d| d.to_string()),
+            cuda_runtime: a.cuda_runtime.map(|major| major.to_string()),
         });
         out.min_macos = usable.requires.min_macos.as_ref().map(|v| v.to_string());
+        out.x86_64_level = usable.requires.x86_64_level.map(|level| level.to_string());
         let artifact = &usable.artifact;
         out.sha256 = artifact.sha256.clone();
         out.size = artifact.size;
@@ -304,6 +306,10 @@ fn issue_code(code: IssueCode) -> PluginIssueCode {
         IssueCode::Downgrade => P::Downgrade,
         IssueCode::VariantChange => P::VariantChange,
         IssueCode::NotInRegistry => P::NotInRegistry,
+        IssueCode::CpuLevelTooLow => P::CpuLevelTooLow,
+        IssueCode::CpuLevelUnverified => P::CpuLevelUnverified,
+        IssueCode::CudaRuntimeMissing => P::CudaRuntimeMissing,
+        IssueCode::CudaRuntimeUnverified => P::CudaRuntimeUnverified,
     }
 }
 
@@ -380,7 +386,7 @@ mod tests {
 
     use app::app::plugin_install::model::{
         AbiVersion, Accelerator, Artifact, CatalogVersion, Compatibility, Compression,
-        ComputeCapability, DottedVersion, Issue, Requirements, UsableVariant, Warning,
+        ComputeCapability, DottedVersion, Issue, Requirements, UsableVariant, Warning, X86Level,
     };
     use app::app::plugin_install::{Drift, ServerPluginStatus as AppStatus};
 
@@ -393,9 +399,11 @@ mod tests {
                     kind: AcceleratorType::NvidiaCuda,
                     min_compute_capability: ComputeCapability::parse("8.9"),
                     min_driver_version: DottedVersion::parse("570"),
+                    cuda_runtime: Some(13),
                 }),
                 requires: Requirements {
                     min_macos: DottedVersion::parse("14.0"),
+                    x86_64_level: Some(X86Level::V3),
                 },
                 artifact: Artifact {
                     url: url::Url::parse("https://mirror.example/p.so.xz?token=secret").unwrap(),
@@ -454,6 +462,8 @@ mod tests {
         assert_eq!(accelerator.r#type, PluginAcceleratorType::NvidiaCuda as i32);
         assert_eq!(accelerator.min_compute_capability.as_deref(), Some("8.9"));
         assert_eq!(cuda.min_macos.as_deref(), Some("14.0"));
+        assert_eq!(accelerator.cuda_runtime.as_deref(), Some("13"));
+        assert_eq!(cuda.x86_64_level.as_deref(), Some("v3"));
         assert_eq!((cuda.size, cuda.uncompressed_size), (10, 40));
         assert!(!cuda.unsupported);
         let future = &version.variants[1];
@@ -491,6 +501,23 @@ mod tests {
             PluginIssueSeverity::Warning as i32
         );
         assert_eq!(judgment.variant.as_deref(), Some("cpu"));
+        for (code, expected) in [
+            (IssueCode::CpuLevelTooLow, PluginIssueCode::CpuLevelTooLow),
+            (
+                IssueCode::CpuLevelUnverified,
+                PluginIssueCode::CpuLevelUnverified,
+            ),
+            (
+                IssueCode::CudaRuntimeMissing,
+                PluginIssueCode::CudaRuntimeMissing,
+            ),
+            (
+                IssueCode::CudaRuntimeUnverified,
+                PluginIssueCode::CudaRuntimeUnverified,
+            ),
+        ] {
+            assert_eq!(issue_code(code), expected);
+        }
 
         let status = to_status(AppStatus {
             server_id: JobworkerpServerId { value: 3 },

@@ -207,6 +207,8 @@ pub struct NamedCatalogVariant {
     pub unsupported: bool,
     pub accelerator: Option<NamedAccelerator>,
     pub min_macos: Option<String>,
+    /// The x86-64 level it is built for (`v3`); applies to x86_64 servers only.
+    pub x86_64_level: Option<String>,
     /// Bytes of the file as fetched.
     pub size: Option<u64>,
 }
@@ -216,6 +218,8 @@ pub struct NamedAccelerator {
     pub kind: AcceleratorType,
     pub min_compute_capability: Option<String>,
     pub min_driver_version: Option<String>,
+    /// The CUDA Toolkit major version whose runtime libraries it links (`13`).
+    pub cuda_runtime: Option<String>,
 }
 
 impl From<&Catalog> for NamedCatalog {
@@ -259,10 +263,14 @@ fn named_variant(variant: &CatalogVariant) -> NamedCatalogVariant {
                 kind: a.kind.clone(),
                 min_compute_capability: a.min_compute_capability.map(|c| c.to_string()),
                 min_driver_version: a.min_driver_version.as_ref().map(|v| v.to_string()),
+                cuda_runtime: a.cuda_runtime.map(|major| major.to_string()),
             }),
         min_macos: usable
             .and_then(|u| u.requires.min_macos.as_ref())
             .map(|v| v.to_string()),
+        x86_64_level: usable
+            .and_then(|u| u.requires.x86_64_level)
+            .map(|level| level.to_string()),
         size: usable.map(|u| u.artifact.size),
     }
 }
@@ -902,8 +910,8 @@ mod tests {
     #[test]
     fn the_catalog_has_no_url() {
         use crate::app::plugin_install::model::{
-            AbiVersion, Artifact, CatalogPlugin, CatalogVersion, Compression, Requirements,
-            UsableVariant,
+            AbiVersion, Accelerator, AcceleratorType, Artifact, CatalogPlugin, CatalogVersion,
+            Compression, Requirements, UsableVariant, X86Level,
         };
         let catalog = Catalog {
             plugins: vec![CatalogPlugin {
@@ -921,8 +929,16 @@ mod tests {
                             name: "cpu".to_string(),
                             target: "x86_64-unknown-linux-gnu".to_string(),
                             usable: Some(UsableVariant {
-                                accelerator: None,
-                                requires: Requirements::default(),
+                                accelerator: Some(Accelerator {
+                                    kind: AcceleratorType::NvidiaCuda,
+                                    min_compute_capability: None,
+                                    min_driver_version: None,
+                                    cuda_runtime: Some(13),
+                                }),
+                                requires: Requirements {
+                                    min_macos: None,
+                                    x86_64_level: Some(X86Level::V3),
+                                },
                                 artifact: Artifact {
                                     url: "https://mirror.example/p.so.xz?token=secret"
                                         .parse()
@@ -951,6 +967,8 @@ mod tests {
         let version = &json["plugins"][0]["versions"][0];
         assert_eq!(version["abi"], "1.1");
         assert_eq!(version["variants"][0]["size"], 100);
+        assert_eq!(version["variants"][0]["x86_64_level"], "v3");
+        assert_eq!(version["variants"][0]["accelerator"]["cuda_runtime"], "13");
         assert_eq!(version["variants"][1]["unsupported"], true);
     }
 }

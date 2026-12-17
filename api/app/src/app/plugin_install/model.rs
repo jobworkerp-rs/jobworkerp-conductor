@@ -132,11 +132,53 @@ pub struct Accelerator {
     pub kind: AcceleratorType,
     pub min_compute_capability: Option<ComputeCapability>,
     pub min_driver_version: Option<DottedVersion>,
+    /// The CUDA Toolkit major version whose runtime libraries the plugin links dynamically;
+    /// None for a plugin that links CUDA statically or loads it at run time.
+    pub cuda_runtime: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Requirements {
     pub min_macos: Option<DottedVersion>,
+    /// Applies to x86_64 servers only.
+    pub x86_64_level: Option<X86Level>,
+}
+
+/// An x86-64 psABI microarchitecture level a plugin is built for. `v1`, the baseline every
+/// x86_64 CPU meets, is no requirement and is not a value of the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum X86Level {
+    V2,
+    V3,
+    V4,
+}
+
+impl X86Level {
+    /// As the registry writes it (`v3`); None for anything else.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "v2" => Some(Self::V2),
+            "v3" => Some(Self::V3),
+            "v4" => Some(Self::V4),
+            _ => None,
+        }
+    }
+
+    /// The level as jobworkerp reports a CPU's.
+    pub fn number(self) -> u32 {
+        match self {
+            Self::V2 => 2,
+            Self::V3 => 3,
+            Self::V4 => 4,
+        }
+    }
+}
+
+/// As the registry writes it (`v3`).
+impl fmt::Display for X86Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}", self.number())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +340,12 @@ pub struct Capabilities {
     pub max_bytes: u64,
     /// Not every jobworkerp reports it.
     pub free_bytes: Option<u64>,
+    /// The x86-64 level of the server's CPU; None off x86_64 and from a jobworkerp before
+    /// 0.28.0.
+    pub x86_64_level: Option<u32>,
+    /// The CUDA libraries (sonames) the server can load; None when not probed (off Linux and
+    /// before jobworkerp 0.28.0), empty when none loaded.
+    pub cuda_libraries: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +456,10 @@ pub enum IssueCode {
     Downgrade,
     VariantChange,
     NotInRegistry,
+    CpuLevelTooLow,
+    CpuLevelUnverified,
+    CudaRuntimeMissing,
+    CudaRuntimeUnverified,
 }
 
 impl IssueCode {
@@ -431,8 +483,12 @@ impl IssueCode {
             | GpuTooOld
             | OsTooOld
             | RunnerNameTaken
-            | RunnerNameChanged => Severity::Incompatible,
-            NoNvidiaGpu | Yanked => Severity::Warning,
+            | RunnerNameChanged
+            | CpuLevelTooLow
+            | CudaRuntimeMissing => Severity::Incompatible,
+            // A plugin built for a higher x86-64 level than the CPU's crashes the worker
+            // process, so an unverified level is more than a note.
+            NoNvidiaGpu | Yanked | CpuLevelUnverified | CudaRuntimeUnverified => Severity::Warning,
             GpuUnverified | OsUnverified | RunnerInUse | AlreadyInstalled | Upgrade | Downgrade
             | VariantChange | NotInRegistry => Severity::Info,
         }
@@ -485,6 +541,18 @@ mod tests {
             .to_string(),
             "1.12"
         );
+    }
+
+    #[test]
+    fn x86_64_levels_are_read_as_the_registry_writes_them() {
+        assert_eq!(X86Level::parse("v2"), Some(X86Level::V2));
+        assert_eq!(X86Level::parse("v4"), Some(X86Level::V4));
+        for bad in ["v1", "v5", "V3", "3", "x86-64-v3", " v3", ""] {
+            assert_eq!(X86Level::parse(bad), None, "{bad}");
+        }
+        assert!(X86Level::V2 < X86Level::V3 && X86Level::V3 < X86Level::V4);
+        assert_eq!(X86Level::V3.number(), 3);
+        assert_eq!(X86Level::V3.to_string(), "v3");
     }
 
     #[test]

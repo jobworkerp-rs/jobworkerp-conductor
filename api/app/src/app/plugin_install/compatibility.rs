@@ -6,7 +6,7 @@ use super::model::{
     AbiVersion, Accelerator, Artifact, Capabilities, CatalogPlugin, CatalogVariant, CatalogVersion,
     Compatibility, ComputeCapability, DottedVersion, GpuFacts, HostFacts, InstalledFacts,
     InstalledState, Issue, IssueCode, ServerFacts, ServerProbe, Severity, Stage, Unavailable,
-    UsableVariant, Verdict,
+    UsableVariant, Verdict, X86Level,
 };
 use super::settings::MAX_BYTES_ENV;
 
@@ -94,21 +94,27 @@ pub fn check(request: &CheckRequest, server: &ServerFacts) -> Compatibility {
     }
     let gpus = server.host.as_ref().map_or(&[][..], |h| h.gpus.as_slice());
     let chosen = match request.variant {
-        Some(name) => named_variant(version, name, &capabilities.target),
-        None => default_variant(version, &capabilities.target, gpus),
+        Some(name) => named_variant(version, name, &capabilities.target).map_err(|i| vec![i]),
+        None => default_variant(version, capabilities, gpus),
     };
     let Chosen {
         variant,
         usable,
-        fallback_note,
+        fallback_notes,
     } = match chosen {
         Ok(chosen) => chosen,
-        Err(refusal) => {
-            issues.push(refusal);
+        Err(refusals) => {
+            issues.extend(refusals);
             return finish(issues, None);
         }
     };
-    issues.extend(fallback_note);
+    let requirements = requirement_issues(usable, capabilities);
+    // The chosen variant's own item says it already, more severely.
+    issues.extend(
+        fallback_notes
+            .into_iter()
+            .filter(|note| requirements.iter().all(|r| r.code != note.code)),
+    );
     issues.extend(size_issues(
         &usable.artifact,
         capabilities,
@@ -117,6 +123,7 @@ pub fn check(request: &CheckRequest, server: &ServerFacts) -> Compatibility {
     if let Some(accelerator) = &usable.accelerator {
         issues.extend(gpu_issue(accelerator, gpus));
     }
+    issues.extend(requirements);
     issues.extend(os_issue(usable, capabilities, server.host.as_ref()));
     issues.extend(installed_issues(request, variant, usable, server));
     finish(issues, Some(variant))
@@ -179,9 +186,8 @@ fn abi_issue(plugin: AbiVersion, server: AbiVersion) -> Option<Issue> {
 struct Chosen<'a> {
     variant: &'a CatalogVariant,
     usable: &'a UsableVariant,
-    /// Set when every CUDA variant was ruled out by the GPUs and one without a GPU requirement
-    /// was chosen instead.
-    fallback_note: Option<Issue>,
+    /// Why variants that would have been preferred were passed over by default (each an Info).
+    fallback_notes: Vec<Issue>,
 }
 
 fn named_variant<'a>(
@@ -216,112 +222,334 @@ fn named_variant<'a>(
     Ok(Chosen {
         variant,
         usable,
-        fallback_note: None,
+        fallback_notes: Vec::new(),
     })
 }
 
-type Candidate<'a> = (&'a CatalogVariant, &'a UsableVariant);
+/// Why a variant is passed over by default. Declared in the order the reasons are checked
+/// and listed: the first that applies to a variant is its reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PassOver {
+    GpuTooOld,
+    CpuLevelTooLow,
+    CudaRuntimeMissing,
+    CpuLevelUnverified,
+    CudaRuntimeUnverified,
+}
 
-/// A variant with a GPU requirement, and how the server's GPUs meet it.
-struct CudaCandidate<'a> {
+impl PassOver {
+    const ALL: [Self; 5] = [
+        Self::GpuTooOld,
+        Self::CpuLevelTooLow,
+        Self::CudaRuntimeMissing,
+        Self::CpuLevelUnverified,
+        Self::CudaRuntimeUnverified,
+    ];
+
+    fn code(self) -> IssueCode {
+        match self {
+            Self::GpuTooOld => IssueCode::GpuTooOld,
+            Self::CpuLevelTooLow => IssueCode::CpuLevelTooLow,
+            Self::CudaRuntimeMissing => IssueCode::CudaRuntimeMissing,
+            Self::CpuLevelUnverified => IssueCode::CpuLevelUnverified,
+            Self::CudaRuntimeUnverified => IssueCode::CudaRuntimeUnverified,
+        }
+    }
+
+    /// Whether it runs is only not known: such a variant is still chosen when none fits.
+    /// Otherwise it is known not to run, and never chosen by default.
+    fn is_deferral(self) -> bool {
+        matches!(self, Self::CpuLevelUnverified | Self::CudaRuntimeUnverified)
+    }
+
+    fn reason(self) -> String {
+        match self {
+            Self::GpuTooOld => "no GPU of the server meets the GPU minimums".to_string(),
+            Self::CpuLevelTooLow => {
+                "the server's CPU is below the x86-64 level required".to_string()
+            }
+            Self::CudaRuntimeMissing => {
+                "the server cannot load the CUDA runtime libraries required".to_string()
+            }
+            Self::CpuLevelUnverified => {
+                format!("the server does not report its CPU level ({UNREPORTING_JOBWORKERP})")
+            }
+            Self::CudaRuntimeUnverified => format!(
+                "the server does not report the CUDA libraries it can load \
+                 ({UNREPORTING_JOBWORKERP})"
+            ),
+        }
+    }
+}
+
+/// A variant of the server's target this conductor can install, and how the server meets it.
+struct Candidate<'a> {
     variant: &'a CatalogVariant,
     usable: &'a UsableVariant,
-    accelerator: &'a Accelerator,
-    fit: GpuFit,
+    /// How the GPUs meet a CUDA variant; None for a variant without a GPU requirement.
+    gpu: Option<GpuFit>,
+    /// The x86-64 level it needs on this server.
+    level: Option<X86Level>,
+    /// None when it fits.
+    passed_over: Option<PassOver>,
 }
+
+impl<'a> Candidate<'a> {
+    fn new(
+        variant: &'a CatalogVariant,
+        usable: &'a UsableVariant,
+        capabilities: &Capabilities,
+        gpus: &[GpuFacts],
+    ) -> Self {
+        let gpu = usable.accelerator.as_ref().map(|a| gpu_fit(a, gpus));
+        let level = required_level(usable, &capabilities.target);
+        let passed_over = [
+            (gpu == Some(GpuFit::TooOld)).then_some(PassOver::GpuTooOld),
+            level_fit(level, capabilities).pass_over(),
+            runtime_fit(usable, capabilities).pass_over(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        Self {
+            variant,
+            usable,
+            gpu,
+            level,
+            passed_over,
+        }
+    }
+
+    fn is_cuda(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    fn capability(&self) -> ComputeCapability {
+        self.usable
+            .accelerator
+            .as_ref()
+            .and_then(|a| a.min_compute_capability)
+            .unwrap_or_default()
+    }
+
+    /// How much the variant is preferred for its level: the highest the CPU meets, or the
+    /// lowest when the CPU's level is not known, as the likeliest to run.
+    fn level_rank(&self, cpu_level_known: bool) -> i64 {
+        let level = i64::from(self.level.map_or(1, X86Level::number));
+        if cpu_level_known {
+            level
+        } else {
+            -level
+        }
+    }
+}
+
+/// A group of candidates of one kind, either fitting or deferred, tried in order.
+struct Tier {
+    cuda: bool,
+    deferred: bool,
+}
+
+const CUDA_FIRST: [Tier; 4] = [
+    Tier {
+        cuda: true,
+        deferred: false,
+    },
+    Tier {
+        cuda: false,
+        deferred: false,
+    },
+    Tier {
+        cuda: true,
+        deferred: true,
+    },
+    Tier {
+        cuda: false,
+        deferred: true,
+    },
+];
+
+const CPU_ONLY: [Tier; 2] = [
+    Tier {
+        cuda: false,
+        deferred: false,
+    },
+    Tier {
+        cuda: false,
+        deferred: true,
+    },
+];
 
 fn default_variant<'a>(
     version: &'a CatalogVersion,
-    target: &str,
+    capabilities: &Capabilities,
     gpus: &[GpuFacts],
-) -> Result<Chosen<'a>, Issue> {
-    let mut cuda: Vec<CudaCandidate> = Vec::new();
-    let mut plain: Vec<Candidate> = Vec::new();
-    // Variants with unknown requirements are not candidates, and are not counted.
-    let candidates = version
+) -> Result<Chosen<'a>, Vec<Issue>> {
+    let target = capabilities.target.as_str();
+    let for_target: Vec<&CatalogVariant> = version
         .variants
         .iter()
         .filter(|v| v.target == target)
-        .filter_map(|v| v.usable.as_ref().map(|u| (v, u)));
-    for (variant, usable) in candidates {
-        match &usable.accelerator {
-            Some(accelerator) => cuda.push(CudaCandidate {
-                variant,
-                usable,
-                accelerator,
-                fit: gpu_fit(accelerator, gpus),
-            }),
-            None => plain.push((variant, usable)),
-        }
-    }
-    if cuda.is_empty() && plain.is_empty() {
-        return Err(issue(
-            IssueCode::NoVariantForTarget,
+        .collect();
+    // Variants with unknown requirements are not candidates, and are not counted.
+    let candidates: Vec<Candidate> = for_target
+        .iter()
+        .filter_map(|v| {
+            v.usable
+                .as_ref()
+                .map(|u| Candidate::new(v, u, capabilities, gpus))
+        })
+        .collect();
+    if candidates.is_empty() {
+        let message = if for_target.is_empty() {
             format!(
                 "version {} has no variant for the server's target {target}",
                 version.version
-            ),
-        ));
-    }
-    let mut fallback_note = None;
-    if !cuda.is_empty() {
-        cuda.retain(|c| c.fit != GpuFit::TooOld);
-        if cuda.is_empty() {
-            let message = "no GPU of the server meets the minimums of the CUDA variants";
-            if plain.is_empty() {
-                return Err(issue(IssueCode::GpuTooOld, message));
-            }
-            fallback_note = Some(Issue {
-                severity: Severity::Info,
-                ..issue(
-                    IssueCode::GpuTooOld,
-                    format!("{message}; the variant without a GPU requirement is chosen"),
-                )
-            });
-        }
+            )
+        } else {
+            format!(
+                "every variant of version {} for the server's target {target} has requirements \
+                 this conductor does not know; a newer conductor may install it",
+                version.version
+            )
+        };
+        return Err(vec![issue(IssueCode::NoVariantForTarget, message)]);
     }
     // Without host facts the server is taken to have no GPU. A version with CUDA variants only
     // still gets one: a GPU may be there without being reported.
     let has_gpu = !gpus.is_empty();
-    let use_cuda = plain.is_empty() || (has_gpu && !cuda.is_empty());
-    let chosen = if use_cuda {
-        match cuda.as_slice() {
-            [only] => Some((only.variant, only.usable)),
-            several => highest_fitting(several),
-        }
-    } else {
-        match plain.as_slice() {
-            [only] => Some(*only),
-            _ => None,
-        }
+    // With a GPU, a variant that fits comes first (CUDA before CPU), then one that cannot be
+    // verified. Without one, when any candidate is a CPU variant only those are tried, even if
+    // none of them can run: that is the build meant for a host without a GPU, and a CUDA
+    // variant there would rest on a GPU nobody reported. A version of CUDA variants only still
+    // gets one (in the same order), as a GPU may be there without being reported.
+    let cpu_only = !has_gpu && candidates.iter().any(|c| !c.is_cuda());
+    let tiers: &[Tier] = if cpu_only { &CPU_ONLY } else { &CUDA_FIRST };
+    let in_tier = |tier: &Tier, c: &Candidate| {
+        c.is_cuda() == tier.cuda
+            && match c.passed_over {
+                None => !tier.deferred,
+                Some(reason) => tier.deferred && reason.is_deferral(),
+            }
     };
-    let Some((variant, usable)) = chosen else {
-        return Err(issue(
+    let pool: Vec<&Candidate> = tiers
+        .iter()
+        .map(|tier| {
+            candidates
+                .iter()
+                .filter(|c| in_tier(tier, c))
+                .collect::<Vec<_>>()
+        })
+        .find(|pool| !pool.is_empty())
+        .unwrap_or_default();
+    if pool.is_empty() {
+        return Err(passed_over_issues(
+            candidates.iter().filter(|c| !cpu_only || !c.is_cuda()),
+            |names, reason| {
+                format!(
+                    "no variant of version {} can run on the server; {names}: {reason}",
+                    version.version
+                )
+            },
+        ));
+    }
+    let Some(chosen) = pick(&pool, capabilities.x86_64_level.is_some()) else {
+        return Err(vec![issue(
             IssueCode::VariantAmbiguous,
             format!(
                 "more than one variant of version {} fits the server; name the variant",
                 version.version
             ),
-        ));
+        )]);
     };
+    let passed_over = candidates
+        .iter()
+        .filter(|c| noted_against(c, chosen, has_gpu));
+    let fallback_notes = passed_over_issues(passed_over, |names, reason| {
+        format!("{names} not chosen: {reason}")
+    })
+    .into_iter()
+    .map(|note| Issue {
+        severity: Severity::Info,
+        ..note
+    })
+    .collect();
     Ok(Chosen {
-        variant,
-        usable,
-        fallback_note,
+        variant: chosen.variant,
+        usable: chosen.usable,
+        fallback_notes,
     })
 }
 
-/// Among CUDA variants a GPU of the server is known to meet, the one needing the highest
-/// compute capability; None when no GPU reports values or the highest is shared.
-fn highest_fitting<'a>(cuda: &[CudaCandidate<'a>]) -> Option<Candidate<'a>> {
-    let capability = |c: &CudaCandidate| c.accelerator.min_compute_capability.unwrap_or_default();
-    let fitting = || cuda.iter().filter(|c| c.fit == GpuFit::Satisfied);
-    let highest = fitting().map(capability).max()?;
-    let mut top = fitting().filter(|c| capability(c) == highest);
+/// The variant of `pool` (all of one kind) to install: the one needing the most the server
+/// meets; None when that is not one variant.
+fn pick<'p, 'a>(pool: &[&'p Candidate<'a>], cpu_level_known: bool) -> Option<&'p Candidate<'a>> {
+    match pool {
+        [only] => Some(*only),
+        // Among several, only GPUs known to meet the minimums tell them apart.
+        several if several[0].is_cuda() => unique_max(
+            several
+                .iter()
+                .copied()
+                .filter(|c| c.gpu == Some(GpuFit::Satisfied)),
+            |c| (c.capability(), c.level_rank(cpu_level_known)),
+        ),
+        several => unique_max(several.iter().copied(), |c| c.level_rank(cpu_level_known)),
+    }
+}
+
+/// The one item with the highest key; None when there is none or the highest is shared.
+fn unique_max<T: Copy, K: Ord>(
+    items: impl Iterator<Item = T> + Clone,
+    key: impl Fn(T) -> K,
+) -> Option<T> {
+    let highest = items.clone().map(&key).max()?;
+    let mut top = items.filter(|c| key(*c) == highest);
     match (top.next(), top.next()) {
-        (Some(only), None) => Some((only.variant, only.usable)),
+        (Some(only), None) => Some(only),
         _ => None,
     }
+}
+
+/// Whether a variant passed over is worth a note on the variant chosen: it would have been
+/// preferred. Within a kind (CUDA or not), the GPU minimums and the CPU level are what the
+/// choice is made by, so falling below them is not a note.
+fn noted_against(candidate: &Candidate, chosen: &Candidate, has_gpu: bool) -> bool {
+    let Some(reason) = candidate.passed_over else {
+        return false;
+    };
+    let chosen_by = matches!(reason, PassOver::GpuTooOld | PassOver::CpuLevelTooLow);
+    match (candidate.is_cuda(), chosen.is_cuda()) {
+        (true, false) => has_gpu,
+        (false, true) => !has_gpu,
+        // The order `pick` uses when the CPU's level is known: what it would have been chosen
+        // by, had it fitted.
+        (true, true) => {
+            !chosen_by
+                && (candidate.capability(), candidate.level) > (chosen.capability(), chosen.level)
+        }
+        (false, false) => !chosen_by && candidate.level > chosen.level,
+    }
+}
+
+/// One item per reason the given variants were passed over, in [`PassOver`] order, each naming
+/// its variants.
+fn passed_over_issues<'c>(
+    candidates: impl Iterator<Item = &'c Candidate<'c>> + Clone,
+    message: impl Fn(&str, &str) -> String,
+) -> Vec<Issue> {
+    PassOver::ALL
+        .into_iter()
+        .filter_map(|reason| {
+            let names: Vec<&str> = candidates
+                .clone()
+                .filter(|c| c.passed_over == Some(reason))
+                .map(|c| c.variant.name.as_str())
+                .collect();
+            (!names.is_empty())
+                .then(|| issue(reason.code(), message(&names.join(", "), &reason.reason())))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +687,131 @@ fn os_issue(
     }
 }
 
+/// The jobworkerp that reports neither the CPU level nor the CUDA libraries, as messages name it.
+const UNREPORTING_JOBWORKERP: &str = "jobworkerp before 0.28.0";
+
+/// The libraries a `cuda_runtime` of N needs, each as `<name>.so.N`.
+const CUDA_RUNTIME_LIBRARIES: [&str; 4] = ["libcudart", "libcublas", "libcublasLt", "libnvrtc"];
+
+/// How the server's CPU meets the x86-64 level a variant is built for.
+enum LevelFit {
+    Met,
+    TooLow {
+        needed: X86Level,
+        cpu: u32,
+    },
+    /// The server does not report its CPU's level.
+    Unverified(X86Level),
+}
+
+/// The level a variant needs on this server. Only x86_64 has levels: one a mirror wrote for
+/// another target is ignored.
+fn required_level(usable: &UsableVariant, target: &str) -> Option<X86Level> {
+    usable
+        .requires
+        .x86_64_level
+        .filter(|_| target.starts_with("x86_64-"))
+}
+
+fn level_fit(needed: Option<X86Level>, capabilities: &Capabilities) -> LevelFit {
+    let Some(needed) = needed else {
+        return LevelFit::Met;
+    };
+    match capabilities.x86_64_level {
+        Some(cpu) if cpu < needed.number() => LevelFit::TooLow { needed, cpu },
+        Some(_) => LevelFit::Met,
+        None => LevelFit::Unverified(needed),
+    }
+}
+
+impl LevelFit {
+    fn pass_over(&self) -> Option<PassOver> {
+        match self {
+            Self::Met => None,
+            Self::TooLow { .. } => Some(PassOver::CpuLevelTooLow),
+            Self::Unverified(_) => Some(PassOver::CpuLevelUnverified),
+        }
+    }
+}
+
+/// How the CUDA libraries the server can load meet a variant's `cuda_runtime`.
+enum RuntimeFit {
+    Met,
+    Missing {
+        major: u32,
+        missing: Vec<String>,
+    },
+    /// The server does not report the libraries it can load.
+    Unverified(u32),
+}
+
+impl RuntimeFit {
+    fn pass_over(&self) -> Option<PassOver> {
+        match self {
+            Self::Met => None,
+            Self::Missing { .. } => Some(PassOver::CudaRuntimeMissing),
+            Self::Unverified(_) => Some(PassOver::CudaRuntimeUnverified),
+        }
+    }
+}
+
+fn runtime_fit(usable: &UsableVariant, capabilities: &Capabilities) -> RuntimeFit {
+    let Some(major) = usable.accelerator.as_ref().and_then(|a| a.cuda_runtime) else {
+        return RuntimeFit::Met;
+    };
+    let Some(loadable) = &capabilities.cuda_libraries else {
+        return RuntimeFit::Unverified(major);
+    };
+    let missing: Vec<String> = CUDA_RUNTIME_LIBRARIES
+        .iter()
+        .map(|library| format!("{library}.so.{major}"))
+        .filter(|soname| !loadable.contains(soname))
+        .collect();
+    if missing.is_empty() {
+        RuntimeFit::Met
+    } else {
+        RuntimeFit::Missing { major, missing }
+    }
+}
+
+/// The CPU level and the CUDA runtime of the variant to install, whether chosen or named.
+fn requirement_issues(usable: &UsableVariant, capabilities: &Capabilities) -> Vec<Issue> {
+    let level = match level_fit(required_level(usable, &capabilities.target), capabilities) {
+        LevelFit::Met => None,
+        LevelFit::TooLow { needed, cpu } => Some(issue(
+            IssueCode::CpuLevelTooLow,
+            format!(
+                "the variant is built for x86-64-{needed}, and the server's CPU is x86-64-v{cpu}"
+            ),
+        )),
+        LevelFit::Unverified(needed) => Some(issue(
+            IssueCode::CpuLevelUnverified,
+            format!(
+                "the variant is built for x86-64-{needed}, and the server does not report its CPU \
+                 level ({UNREPORTING_JOBWORKERP}); on a CPU below it the plugin crashes the worker"
+            ),
+        )),
+    };
+    let runtime = match runtime_fit(usable, capabilities) {
+        RuntimeFit::Met => None,
+        RuntimeFit::Missing { major, missing } => Some(issue(
+            IssueCode::CudaRuntimeMissing,
+            format!(
+                "the variant links the CUDA {major} runtime, and the server cannot load {}",
+                missing.join(", ")
+            ),
+        )),
+        RuntimeFit::Unverified(major) => Some(issue(
+            IssueCode::CudaRuntimeUnverified,
+            format!(
+                "the variant links the CUDA {major} runtime, and the server does not report the \
+                 CUDA libraries it can load ({UNREPORTING_JOBWORKERP})"
+            ),
+        )),
+    };
+    level.into_iter().chain(runtime).collect()
+}
+
 fn installed_issues(
     request: &CheckRequest,
     variant: &CatalogVariant,
@@ -572,7 +925,7 @@ fn version_issue(
 
 #[cfg(test)]
 mod tests {
-    use super::super::model::{AcceleratorType, Compression, Requirements};
+    use super::super::model::{AcceleratorType, Compression, Requirements, X86Level};
     use super::*;
     use url::Url;
 
@@ -611,7 +964,19 @@ mod tests {
             kind: AcceleratorType::NvidiaCuda,
             min_compute_capability: min_cc.map(|c| ComputeCapability::parse(c).unwrap()),
             min_driver_version: min_driver.map(|d| DottedVersion::parse(d).unwrap()),
+            cuda_runtime: None,
         });
+        variant
+    }
+
+    fn needs_level(mut variant: CatalogVariant, level: X86Level) -> CatalogVariant {
+        variant.usable.as_mut().unwrap().requires.x86_64_level = Some(level);
+        variant
+    }
+
+    fn needs_runtime(mut variant: CatalogVariant, major: u32) -> CatalogVariant {
+        let usable = variant.usable.as_mut().unwrap();
+        usable.accelerator.as_mut().unwrap().cuda_runtime = Some(major);
         variant
     }
 
@@ -675,6 +1040,8 @@ mod tests {
             abi: AbiVersion { major: 1, minor: 1 },
             max_bytes: GIB,
             free_bytes: None,
+            x86_64_level: None,
+            cuda_libraries: None,
         }
     }
 
@@ -720,6 +1087,37 @@ mod tests {
             probe: ServerProbe::Capabilities(caps),
             ..server()
         }
+    }
+
+    /// A server with `gpus` that reports its CPU level and CUDA libraries as given (None as a
+    /// jobworkerp before 0.28.0 does).
+    fn reporting(
+        level: Option<u32>,
+        libraries: Option<Vec<String>>,
+        gpus: Vec<GpuFacts>,
+    ) -> ServerFacts {
+        let mut s = with_capabilities(|c| {
+            c.x86_64_level = level;
+            c.cuda_libraries = libraries;
+        });
+        s.host.as_mut().unwrap().gpus = gpus;
+        s
+    }
+
+    /// Every library a `cuda_runtime` of `major` needs.
+    fn runtime_of(major: u32) -> Vec<String> {
+        ["libcudart", "libcublas", "libcublasLt", "libnvrtc"]
+            .iter()
+            .map(|l| format!("{l}.so.{major}"))
+            .collect()
+    }
+
+    fn ada() -> Vec<GpuFacts> {
+        vec![gpu(Some("8.9"), Some("575"))]
+    }
+
+    fn severities(result: &Compatibility) -> Vec<Severity> {
+        result.issues.iter().map(|i| i.severity).collect()
     }
 
     fn installed(
@@ -1307,6 +1705,552 @@ mod tests {
             summary(&judge(None, &one_fits_lower)),
             (Verdict::Compatible, Some("cuda-cc89"), vec![])
         );
+    }
+
+    #[test]
+    fn a_cpu_level_is_checked_on_the_variant_chosen_or_named() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![needs_level(plain("cpu-v3", LINUX), X86Level::V3)],
+        )]);
+        for level in [3, 4] {
+            let server = reporting(Some(level), None, vec![]);
+            assert_eq!(
+                summary(&judge_in(&p, None, None, &server)),
+                (Verdict::Compatible, Some("cpu-v3"), vec![]),
+                "{level}"
+            );
+        }
+        let v2 = reporting(Some(2), None, vec![]);
+        let refused = judge_in(&p, None, None, &v2);
+        assert_eq!(
+            summary(&refused),
+            (Verdict::Incompatible, None, vec![IssueCode::CpuLevelTooLow])
+        );
+        let named = judge_in(&p, None, Some("cpu-v3"), &v2);
+        assert_eq!(
+            summary(&named),
+            (
+                Verdict::Incompatible,
+                Some("cpu-v3"),
+                vec![IssueCode::CpuLevelTooLow]
+            )
+        );
+        assert!(
+            named.issues[0].message.contains("x86-64-v3")
+                && named.issues[0].message.contains("x86-64-v2"),
+            "{}",
+            named.issues[0].message
+        );
+        // A jobworkerp before 0.28.0: installed with a warning, by default or named.
+        let unreported = reporting(None, None, vec![]);
+        for variant in [None, Some("cpu-v3")] {
+            let result = judge_in(&p, None, variant, &unreported);
+            assert_eq!(
+                summary(&result),
+                (
+                    Verdict::CompatibleWithWarnings,
+                    Some("cpu-v3"),
+                    vec![IssueCode::CpuLevelUnverified]
+                ),
+                "{variant:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_highest_level_the_cpu_meets_is_chosen_and_an_unreported_one_gets_no_requirement() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                plain("cpu", LINUX),
+                needs_level(plain("cpu-v3", LINUX), X86Level::V3),
+            ],
+        )]);
+        let at = |level| judge_in(&p, None, None, &reporting(level, None, vec![]));
+        for level in [1, 2] {
+            assert_eq!(
+                summary(&at(Some(level))),
+                (Verdict::Compatible, Some("cpu"), vec![])
+            );
+        }
+        assert_eq!(
+            summary(&at(Some(3))),
+            (Verdict::Compatible, Some("cpu-v3"), vec![])
+        );
+        let unreported = at(None);
+        assert_eq!(
+            summary(&unreported),
+            (
+                Verdict::Compatible,
+                Some("cpu"),
+                vec![IssueCode::CpuLevelUnverified]
+            )
+        );
+        assert_eq!(severities(&unreported), [Severity::Info]);
+
+        // Only variants with a level: the lowest, with the warning alone.
+        let levels_only = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                needs_level(plain("cpu-v3", LINUX), X86Level::V3),
+                needs_level(plain("cpu-v2", LINUX), X86Level::V2),
+            ],
+        )]);
+        let result = judge_in(&levels_only, None, None, &reporting(None, None, vec![]));
+        assert_eq!(
+            summary(&result),
+            (
+                Verdict::CompatibleWithWarnings,
+                Some("cpu-v2"),
+                vec![IssueCode::CpuLevelUnverified]
+            )
+        );
+        assert_eq!(severities(&result), [Severity::Warning]);
+
+        // The same level twice cannot be told apart.
+        let twins = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                plain("cpu", LINUX),
+                needs_level(plain("a", LINUX), X86Level::V3),
+                needs_level(plain("b", LINUX), X86Level::V3),
+            ],
+        )]);
+        assert_eq!(
+            codes(&judge_in(
+                &twins,
+                None,
+                None,
+                &reporting(Some(4), None, vec![])
+            )),
+            [IssueCode::VariantAmbiguous]
+        );
+        assert_eq!(
+            judge_in(&twins, None, None, &reporting(Some(2), None, vec![]))
+                .variant
+                .as_deref(),
+            Some("cpu")
+        );
+    }
+
+    #[test]
+    fn a_cuda_variant_needing_a_higher_level_than_the_cpu_is_not_chosen() {
+        let with_cpu = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                plain("cpu", LINUX),
+                needs_level(cuda("cuda", Some("8.9"), None), X86Level::V3),
+            ],
+        )]);
+        let result = judge_in(&with_cpu, None, None, &reporting(Some(2), None, ada()));
+        assert_eq!(
+            summary(&result),
+            (
+                Verdict::Compatible,
+                Some("cpu"),
+                vec![IssueCode::CpuLevelTooLow]
+            )
+        );
+        assert_eq!(severities(&result), [Severity::Info]);
+        // Without a GPU the CUDA variant would not be chosen anyway: nothing to note.
+        assert_eq!(
+            summary(&judge_in(
+                &with_cpu,
+                None,
+                None,
+                &reporting(Some(2), None, vec![])
+            )),
+            (Verdict::Compatible, Some("cpu"), vec![])
+        );
+
+        // As llama-cpp builds: every x86_64 variant needs v3, and its CUDA links statically.
+        let all_v3 = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                needs_level(plain("cpu-v3", LINUX), X86Level::V3),
+                needs_level(cuda("cuda", Some("8.9"), None), X86Level::V3),
+            ],
+        )]);
+        assert_eq!(
+            summary(&judge_in(
+                &all_v3,
+                None,
+                None,
+                &reporting(Some(2), None, ada())
+            )),
+            (Verdict::Incompatible, None, vec![IssueCode::CpuLevelTooLow])
+        );
+        assert_eq!(
+            summary(&judge_in(
+                &all_v3,
+                None,
+                None,
+                &reporting(Some(3), Some(vec![]), ada())
+            )),
+            (Verdict::Compatible, Some("cuda"), vec![])
+        );
+        assert_eq!(
+            summary(&judge_in(
+                &all_v3,
+                None,
+                None,
+                &reporting(None, None, ada())
+            )),
+            (
+                Verdict::CompatibleWithWarnings,
+                Some("cuda"),
+                vec![IssueCode::CpuLevelUnverified]
+            )
+        );
+    }
+
+    #[test]
+    fn a_cuda_runtime_needs_every_library_of_its_major_version() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                plain("cpu", LINUX),
+                needs_runtime(cuda("cuda13", Some("8.9"), None), 13),
+            ],
+        )]);
+        let judge_with = |libraries: Option<Vec<String>>, variant: Option<&str>| {
+            judge_in(&p, None, variant, &reporting(Some(3), libraries, ada()))
+        };
+        assert_eq!(
+            summary(&judge_with(Some(runtime_of(13)), None)),
+            (Verdict::Compatible, Some("cuda13"), vec![])
+        );
+        let mut partial = runtime_of(13);
+        partial.retain(|l| l != "libnvrtc.so.13");
+        for libraries in [partial.clone(), runtime_of(12), vec![]] {
+            let result = judge_with(Some(libraries.clone()), None);
+            assert_eq!(
+                summary(&result),
+                (
+                    Verdict::Compatible,
+                    Some("cpu"),
+                    vec![IssueCode::CudaRuntimeMissing]
+                ),
+                "{libraries:?}"
+            );
+            assert_eq!(severities(&result), [Severity::Info]);
+        }
+        let named = judge_with(Some(partial), Some("cuda13"));
+        assert_eq!(
+            summary(&named),
+            (
+                Verdict::Incompatible,
+                Some("cuda13"),
+                vec![IssueCode::CudaRuntimeMissing]
+            )
+        );
+        let message = &named.issues[0].message;
+        assert!(
+            message.contains("libnvrtc.so.13") && !message.contains("libcudart"),
+            "{message}"
+        );
+
+        // A jobworkerp before 0.28.0 does not report its libraries.
+        let unreported = judge_with(None, None);
+        assert_eq!(
+            summary(&unreported),
+            (
+                Verdict::Compatible,
+                Some("cpu"),
+                vec![IssueCode::CudaRuntimeUnverified]
+            )
+        );
+        assert_eq!(severities(&unreported), [Severity::Info]);
+        assert_eq!(
+            summary(&judge_with(None, Some("cuda13"))),
+            (
+                Verdict::CompatibleWithWarnings,
+                Some("cuda13"),
+                vec![IssueCode::CudaRuntimeUnverified]
+            )
+        );
+        // Without a GPU the CUDA variant would not be chosen anyway.
+        assert_eq!(
+            summary(&judge_in(&p, None, None, &reporting(Some(3), None, vec![]))),
+            (Verdict::Compatible, Some("cpu"), vec![])
+        );
+    }
+
+    #[test]
+    fn a_cuda_only_version_with_a_runtime_is_refused_or_warned() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![needs_runtime(cuda("cuda13", Some("8.9"), None), 13)],
+        )]);
+        assert_eq!(
+            summary(&judge_in(
+                &p,
+                None,
+                None,
+                &reporting(Some(3), Some(runtime_of(12)), ada())
+            )),
+            (
+                Verdict::Incompatible,
+                None,
+                vec![IssueCode::CudaRuntimeMissing]
+            )
+        );
+        assert_eq!(
+            summary(&judge_in(&p, None, None, &reporting(None, None, ada()))),
+            (
+                Verdict::CompatibleWithWarnings,
+                Some("cuda13"),
+                vec![IssueCode::CudaRuntimeUnverified]
+            )
+        );
+    }
+
+    #[test]
+    fn a_statically_linked_cuda_variant_is_chosen_without_any_report_as_before() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![plain("cpu", LINUX), cuda("cuda", Some("8.9"), None)],
+        )]);
+        assert_eq!(
+            summary(&judge_in(&p, None, None, &reporting(None, None, ada()))),
+            (Verdict::Compatible, Some("cuda"), vec![])
+        );
+    }
+
+    #[test]
+    fn without_a_gpu_a_cuda_variant_does_not_push_out_a_cpu_variant_that_cannot_be_verified() {
+        let cpu_v3 = || needs_level(plain("cpu-v3", LINUX), X86Level::V3);
+        let one = plugin_with(vec![version(
+            "0.3.0",
+            vec![cpu_v3(), cuda("cuda", Some("8.9"), None)],
+        )]);
+        let two = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                cpu_v3(),
+                cuda("cuda-cc89", Some("8.9"), None),
+                cuda("cuda-cc120", Some("12.0"), None),
+            ],
+        )]);
+        for p in [&one, &two] {
+            assert_eq!(
+                summary(&judge_in(p, None, None, &reporting(None, None, vec![]))),
+                (
+                    Verdict::CompatibleWithWarnings,
+                    Some("cpu-v3"),
+                    vec![IssueCode::CpuLevelUnverified]
+                )
+            );
+        }
+        // With a GPU the CUDA variant that fits is still preferred.
+        assert_eq!(
+            summary(&judge_in(&one, None, None, &reporting(None, None, ada()))),
+            (Verdict::Compatible, Some("cuda"), vec![])
+        );
+    }
+
+    #[test]
+    fn without_a_gpu_a_cuda_only_version_still_prefers_the_cuda_variant_that_fits() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                cuda("cuda", Some("8.9"), None),
+                needs_runtime(cuda("cuda13", Some("8.9"), None), 13),
+                needs_level(cuda("cuda-v3", Some("8.9"), None), X86Level::V3),
+            ],
+        )]);
+        let no_host = ServerFacts {
+            host: None,
+            ..reporting(None, None, vec![])
+        };
+        for server in [&reporting(None, None, vec![]), &no_host] {
+            // cuda-v3 would have been preferred had the CPU's level been known.
+            assert_eq!(
+                summary(&judge_in(&p, None, None, server)),
+                (
+                    Verdict::CompatibleWithWarnings,
+                    Some("cuda"),
+                    vec![IssueCode::CpuLevelUnverified, IssueCode::NoNvidiaGpu]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_gpu_a_version_with_cpu_variants_that_cannot_run_is_refused_for_the_cpu() {
+        let cpu_v3 = || needs_level(plain("cpu-v3", LINUX), X86Level::V3);
+        let versions = [
+            vec![
+                cpu_v3(),
+                cuda("cuda-cc89", Some("8.9"), None),
+                cuda("cuda-cc120", Some("12.0"), None),
+            ],
+            vec![cpu_v3(), cuda("cuda", Some("8.9"), None)],
+            vec![
+                cpu_v3(),
+                needs_runtime(cuda("cuda13", Some("8.9"), None), 13),
+            ],
+        ];
+        for variants in versions {
+            let p = plugin_with(vec![version("0.3.0", variants)]);
+            let result = judge_in(&p, None, None, &reporting(Some(2), Some(vec![]), vec![]));
+            assert_eq!(
+                summary(&result),
+                (Verdict::Incompatible, None, vec![IssueCode::CpuLevelTooLow]),
+                "{:?}",
+                p.versions[0]
+                    .variants
+                    .iter()
+                    .map(|v| &v.name)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_cuda_variant_needing_a_level_put_after_one_without_is_noted() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                cuda("cuda", Some("8.9"), None),
+                needs_level(cuda("cuda-v3", Some("8.9"), None), X86Level::V3),
+            ],
+        )]);
+        let result = judge_in(&p, None, None, &reporting(None, None, ada()));
+        assert_eq!(
+            summary(&result),
+            (
+                Verdict::Compatible,
+                Some("cuda"),
+                vec![IssueCode::CpuLevelUnverified]
+            )
+        );
+        assert_eq!(severities(&result), [Severity::Info]);
+        // The CPU meets it: the higher level is chosen.
+        assert_eq!(
+            judge_in(&p, None, None, &reporting(Some(3), None, ada()))
+                .variant
+                .as_deref(),
+            Some("cuda-v3")
+        );
+    }
+
+    #[test]
+    fn a_cuda_variant_without_a_runtime_is_preferred_to_one_that_cannot_be_verified() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                cuda("static", Some("8.9"), None),
+                needs_runtime(cuda("cuda13", Some("12.0"), None), 13),
+            ],
+        )]);
+        let blackwell = vec![gpu(Some("12.0"), Some("575"))];
+        let result = judge_in(&p, None, None, &reporting(Some(3), None, blackwell.clone()));
+        assert_eq!(
+            summary(&result),
+            (
+                Verdict::Compatible,
+                Some("static"),
+                vec![IssueCode::CudaRuntimeUnverified]
+            )
+        );
+        assert_eq!(
+            judge_in(
+                &p,
+                None,
+                None,
+                &reporting(Some(3), Some(runtime_of(13)), blackwell)
+            )
+            .variant
+            .as_deref(),
+            Some("cuda13")
+        );
+    }
+
+    #[test]
+    fn the_notes_of_every_reason_a_variant_was_passed_over_are_kept() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                plain("cpu", LINUX),
+                needs_level(plain("cpu-v3", LINUX), X86Level::V3),
+                cuda("cuda-cc120", Some("12.0"), None),
+                needs_runtime(cuda("cuda13", Some("8.9"), None), 13),
+            ],
+        )]);
+        let result = judge_in(&p, None, None, &reporting(None, None, ada()));
+        assert_eq!(
+            summary(&result),
+            (
+                Verdict::Compatible,
+                Some("cpu"),
+                vec![
+                    IssueCode::GpuTooOld,
+                    IssueCode::CpuLevelUnverified,
+                    IssueCode::CudaRuntimeUnverified
+                ]
+            )
+        );
+        assert!(severities(&result).iter().all(|s| *s == Severity::Info));
+    }
+
+    #[test]
+    fn every_reason_no_variant_is_left_is_given() {
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![
+                needs_level(plain("cpu-v3", LINUX), X86Level::V3),
+                needs_runtime(cuda("cuda13", Some("8.9"), None), 13),
+            ],
+        )]);
+        let result = judge_in(&p, None, None, &reporting(Some(2), Some(vec![]), ada()));
+        assert_eq!(
+            summary(&result),
+            (
+                Verdict::Incompatible,
+                None,
+                vec![IssueCode::CpuLevelTooLow, IssueCode::CudaRuntimeMissing]
+            )
+        );
+        assert!(severities(&result)
+            .iter()
+            .all(|s| *s == Severity::Incompatible));
+    }
+
+    #[test]
+    fn a_cpu_level_is_ignored_off_x86_64() {
+        const ARM: &str = "aarch64-unknown-linux-gnu";
+        let p = plugin_with(vec![version(
+            "0.3.0",
+            vec![needs_level(plain("cpu", ARM), X86Level::V3)],
+        )]);
+        let arm = ServerFacts {
+            probe: ServerProbe::Capabilities(Capabilities {
+                cuda_libraries: Some(vec![]),
+                ..capabilities(ARM)
+            }),
+            ..server()
+        };
+        assert_eq!(
+            summary(&judge_in(&p, None, None, &arm)),
+            (Verdict::Compatible, Some("cpu"), vec![])
+        );
+    }
+
+    #[test]
+    fn variants_this_conductor_cannot_read_for_the_target_ask_for_a_newer_conductor() {
+        let only_unknown = plugin_with(vec![version("0.3.0", vec![unsupported("cpu-v3", LINUX)])]);
+        let result = judge_in(&only_unknown, None, None, &server());
+        assert_eq!(codes(&result), [IssueCode::NoVariantForTarget]);
+        assert!(
+            result.issues[0].message.contains("newer conductor"),
+            "{}",
+            result.issues[0].message
+        );
+        let other_target = plugin_with(vec![version("0.3.0", vec![metal()])]);
+        let result = judge_in(&other_target, None, None, &server());
+        assert!(!result.issues[0].message.contains("conductor"));
     }
 
     #[test]

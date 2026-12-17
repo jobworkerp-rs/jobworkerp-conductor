@@ -22,6 +22,10 @@ message PluginAccelerator {
   PluginAcceleratorType type = 1;
   optional string min_compute_capability = 2;  // e.g. "8.9"
   optional string min_driver_version = 3;      // e.g. "570"
+  // The CUDA Toolkit major version whose runtime libraries the plugin links
+  // dynamically (libcudart.so.N and the like); unset for one that links CUDA
+  // statically.
+  optional string cuda_runtime = 4;  // e.g. "13"
 }
 
 // One build of a plugin version for one target.
@@ -40,6 +44,9 @@ message PluginCatalogVariant {
   // The variant has requirements this conductor does not know: it can be named but not
   // installed.
   bool unsupported = 9;
+  // The x86-64 level the variant is built for, as the registry writes it; applies to
+  // x86_64 servers only.
+  optional string x86_64_level = 10;  // "v2", "v3" or "v4"
 }
 
 message PluginCatalogVersion {
