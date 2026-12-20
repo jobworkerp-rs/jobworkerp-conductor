@@ -6,7 +6,7 @@
 # The release archive is checked against the SHA256SUMS of the same release
 # before anything is extracted. Running it again with the same options is
 # safe: an installed version is not fetched again and the settings are
-# rewritten to the same content.
+# rewritten to the same content, apart from jobworkerp.local.env (see --help).
 #
 # Exit status: 1 when fetching, checking or starting fails, 2 on usage errors
 # and on hosts jobworkerp has no build for.
@@ -18,7 +18,7 @@ RELEASES_URL=${JOBWORKERP_HOST_RELEASE_URL:-https://github.com/jobworkerp-rs/job
 ATTESTATION_REPO=jobworkerp-rs/jobworkerp-rs
 # The Linux builds link against the glibc of Ubuntu 24.04.
 MIN_GLIBC=2.39
-# The first jobworkerp with PluginService, which --enable-plugin-install needs.
+# The first jobworkerp with PluginService, which plugin install needs.
 MIN_PLUGIN_INSTALL_VERSION=0.27
 MEMBERS=(all-in-one LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt)
 UNIT_NAME=jobworkerp.service
@@ -50,9 +50,10 @@ jobworkerp:
   --channel-concurrencies N,M  ... and their concurrency; give all three or none
   --env KEY=VALUE            any other jobworkerp setting (repeatable, wins last)
   --env-file PATH            KEY=VALUE lines read before --env (repeatable)
-  --enable-plugin-install    accept plugins the conductor installs (jobworkerp
-                             0.27.0 or later); they are kept in
-                             <prefix>/work/installed-plugins
+  --disable-plugin-install   refuse plugins the conductor installs; they are
+                             accepted by default on jobworkerp 0.27.0 or
+                             later and kept in <prefix>/work/installed-plugins
+  --enable-plugin-install    accept them, and refuse an older --version
 
 Installation:
   --version latest|X.Y.Z     jobworkerp release (default: latest)
@@ -65,11 +66,16 @@ Installation:
   --no-start                 install and configure only
   -h, --help                 show this help
 
+<prefix>/jobworkerp.env is rewritten from the options on every run. Put the
+settings of this host in <prefix>/jobworkerp.local.env instead (created empty
+on the first run): it is never rewritten, and its KEY=VALUE lines override
+the options, the env files and --env. jobworkerp reads it at every start.
+
 jobworkerp runs any command a job asks for with the rights of its user; run
 it as a dedicated user (--run-as) unless agents should be able to maintain
-the host. A plugin is code jobworkerp loads with the same rights; with
---enable-plugin-install, anyone who reaches the gRPC port can install one, so
-keep the port on a trusted network.
+the host. A plugin is code jobworkerp loads with the same rights; unless
+--disable-plugin-install is given, anyone who reaches the gRPC port can
+install one, as they can run any command. Keep the port on a trusted network.
 EOF
 }
 
@@ -107,8 +113,12 @@ env_index() {
   return 1
 }
 
+# set_env <key> <value>: every value is checked as it comes in, as one that is
+# overridden later may still be written: the env file gets the generated
+# values even where the host settings override them.
 set_env() {
   local i
+  check_value "$1" "$2"
   if i=$(env_index "$1"); then
     env_values[i]=$2
   else
@@ -130,6 +140,17 @@ add_assignment() {
   key=${assignment%%=*}
   [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || usage_error "${where}: invalid name '${key}'"
   set_env "${key}" "${assignment#*=}"
+}
+
+# read_env_file <file>: its KEY=VALUE lines, skipping blanks and comments.
+read_env_file() {
+  local file=$1 line
+  [[ -r "${file}" && -f "${file}" ]] || usage_error "cannot read the env file ${file}"
+  # shellcheck disable=SC2094 # the file name only labels error messages
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    [[ -n "${line//[[:space:]]/}" && "${line}" != \#* ]] || continue
+    add_assignment "${file}" "${line}"
+  done <"${file}"
 }
 
 # check_value <name> <value>: the env file is read by systemd as well as by
@@ -164,6 +185,9 @@ systemd_user=0
 run_as=
 no_start=0
 verify_attestation=0
+enable_plugin_install=0
+disable_plugin_install=0
+# Decided by decide_plugin_install once the version is known.
 plugin_install=0
 
 parse_args() {
@@ -183,7 +207,8 @@ parse_args() {
       --user) systemd_user=1 ;;
       --no-start) no_start=1 ;;
       --verify-attestation) verify_attestation=1 ;;
-      --enable-plugin-install) plugin_install=1 ;;
+      --enable-plugin-install) enable_plugin_install=1 ;;
+      --disable-plugin-install) disable_plugin_install=1 ;;
       --*)
         value=${2-}
         case "${option}" in
@@ -253,6 +278,8 @@ validate_args() {
     [[ "${label}" =~ ^[^=,]+=[^,]*$ ]] || usage_error "--label: expected KEY=VALUE without commas, got '${label}'"
     check_value "--label" "${label}"
   done
+  [[ "${enable_plugin_install}" -eq 0 || "${disable_plugin_install}" -eq 0 ]] \
+    || usage_error "give --enable-plugin-install or --disable-plugin-install, not both"
   [[ "${version}" == latest ]] || is_version "${version#v}" \
     || usage_error "--version: expected latest or X.Y.Z, got '${version}'"
   version=${version#v}
@@ -261,12 +288,18 @@ validate_args() {
   fi
 }
 
-# check_plugin_install_version: an older jobworkerp would start without
-# PluginService, and the conductor could not install anything.
-check_plugin_install_version() {
-  [[ "${plugin_install}" -eq 1 ]] || return 0
-  version_at_least "${version}" "${MIN_PLUGIN_INSTALL_VERSION}" \
-    || usage_error "--enable-plugin-install needs jobworkerp ${MIN_PLUGIN_INSTALL_VERSION} or later, not ${version}"
+# decide_plugin_install: on unless --disable-plugin-install. An older
+# jobworkerp would start without PluginService and ignore the settings, so
+# they are left out for it, and --enable-plugin-install is refused.
+decide_plugin_install() {
+  [[ "${disable_plugin_install}" -eq 0 ]] || return 0
+  if version_at_least "${version}" "${MIN_PLUGIN_INSTALL_VERSION}"; then
+    plugin_install=1
+  elif [[ "${enable_plugin_install}" -eq 1 ]]; then
+    usage_error "--enable-plugin-install needs jobworkerp ${MIN_PLUGIN_INSTALL_VERSION} or later, not ${version}"
+  else
+    log "jobworkerp ${version} cannot install plugins (${MIN_PLUGIN_INSTALL_VERSION} or later can); plugin install stays off"
+  fi
 }
 
 # home_dir <XDG directory> <fallback under HOME> <what needs it>: the XDG
@@ -281,8 +314,12 @@ home_dir() {
   fi
 }
 
-# resolve_paths: the prefix (with its default) and the token file as absolute
-# paths, since jobworkerp runs from its work directory.
+env_file=
+host_env_file=
+applied_state_file=
+
+# resolve_paths: the prefix (with its default), the files under it, and the
+# token file as absolute paths, since jobworkerp runs from its work directory.
 resolve_paths() {
   if [[ -z "${prefix}" ]]; then
     if [[ "$(id -u)" -eq 0 ]]; then
@@ -292,13 +329,21 @@ resolve_paths() {
     fi
   fi
   prefix=$(absolute "${prefix}")
+  env_file="${prefix}/jobworkerp.env"
+  host_env_file="${prefix}/jobworkerp.local.env"
+  applied_state_file="${prefix}/.systemd-applied-state"
   [[ -z "${join_token_file}" ]] || join_token_file=$(absolute "${join_token_file}")
 }
 
-# build_env <work dir>: the env file's entries, from the defaults, the
-# options, the env files and --env, in that order.
+# The values written to the env file, for the first entries of env_keys: the
+# host settings are left out, as jobworkerp reads them from their own file.
+generated_values=()
+
+# build_env <work dir>: the entries jobworkerp starts with, from the defaults,
+# the options, the env files, --env and the host settings, in that order. The
+# host settings are checked here as well, though jobworkerp reads them itself.
 build_env() {
-  local work_dir=$1 file line labels_joined i
+  local work_dir=$1 file line labels_joined
   set_env STORAGE_TYPE Standalone
   set_env SQLITE_URL "sqlite://${work_dir}/jobworkerp.sqlite3"
   set_env PLUGINS_RUNNER_DIR "${work_dir}/plugins"
@@ -308,10 +353,15 @@ build_env() {
     # are registered from its records, not by scanning a directory.
     set_env PLUGIN_INSTALL_DIR "${work_dir}/installed-plugins"
   fi
-  # jobworkerp ignores every LOG_ setting unless both of these are set.
-  set_env LOG_USE_JSON false
+  # jobworkerp ignores every LOG_ setting unless both of these are set. JSON
+  # keeps each event on one line without colour codes, for journald and log
+  # files.
+  set_env LOG_USE_JSON true
   set_env LOG_USE_STDOUT true
   set_env LOG_FILE_DIR "${work_dir}/log"
+  # jobworkerp filters by RUST_LOG as well as LOG_LEVEL, and logs errors only
+  # without it.
+  set_env RUST_LOG info
   [[ -z "${grpc_addr}" ]] || set_env GRPC_ADDR "${grpc_addr}"
   if [[ -n "${conductor_url}" ]]; then
     set_env CONDUCTOR_URL "${conductor_url}"
@@ -332,21 +382,28 @@ build_env() {
   [[ -z "${channels}" ]] || set_env WORKER_CHANNELS "${channels}"
   [[ -z "${channel_concurrencies}" ]] || set_env WORKER_CHANNEL_CONCURRENCIES "${channel_concurrencies}"
   for file in ${env_files[@]+"${env_files[@]}"}; do
-    [[ -r "${file}" && -f "${file}" ]] || usage_error "cannot read the env file ${file}"
-    # shellcheck disable=SC2094 # the file name only labels error messages
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-      [[ -n "${line//[[:space:]]/}" && "${line}" != \#* ]] || continue
-      add_assignment "${file}" "${line}"
-    done <"${file}"
+    read_env_file "${file}"
   done
   for line in ${extra_env[@]+"${extra_env[@]}"}; do
     add_assignment "--env" "${line}"
   done
-  for ((i = 0; i < ${#env_keys[@]}; i++)); do
-    check_value "${env_keys[i]}" "${env_values[i]}"
-  done
+  generated_values=("${env_values[@]}")
+  apply_host_env
   check_worker_settings
   check_plugin_install_dir
+}
+
+# apply_host_env: the host settings over the generated entries. set_env
+# replaces in place, so the generated entries keep their indexes.
+apply_host_env() {
+  local i
+  [[ -e "${host_env_file}" ]] || return 0
+  read_env_file "${host_env_file}"
+  # Only the name is shown: the value may be the join token.
+  for ((i = 0; i < ${#generated_values[@]}; i++)); do
+    [[ "${env_values[i]}" == "${generated_values[i]}" ]] \
+      || log "${host_env_file} overrides ${env_keys[i]}"
+  done
 }
 
 # check_plugin_install_dir: --env may move the directory. jobworkerp runs from
@@ -370,7 +427,7 @@ check_worker_settings() {
   numbers=$(get_env WORKER_CHANNEL_CONCURRENCIES) && given=$((given + 1))
   [[ "${given}" -ne 0 ]] || return 0
   [[ "${given}" -eq 3 ]] \
-    || usage_error "give all of --default-concurrency, --channels and --channel-concurrencies, or none"
+    || usage_error "give all of --default-concurrency, --channels and --channel-concurrencies (WORKER_DEFAULT_CONCURRENCY, WORKER_CHANNELS, WORKER_CHANNEL_CONCURRENCIES), or none"
   IFS=, read -r -a name_list <<<"${names}"
   IFS=, read -r -a number_list <<<"${numbers}"
   for number in "${concurrency}" ${number_list[@]+"${number_list[@]}"}; do
@@ -574,15 +631,25 @@ switch_current() {
 }
 
 # --- configuration and start ------------------------------------------------
-env_file=
+# write_atomically <file>: stdin as <file> (mode 600, as it may hold the join
+# token), replaced in one rename so that a service starting meanwhile never
+# reads half of it.
+write_atomically() {
+  local tmp
+  tmp=$(mktemp "$1.XXXXXX")
+  cat >"${tmp}"
+  mv "${tmp}" "$1"
+}
 
 write_env_file() {
   local tmp i
   tmp=$(mktemp "${env_file}.XXXXXX")
   chmod 600 "${tmp}"
   {
-    for ((i = 0; i < ${#env_keys[@]}; i++)); do
-      printf '%s=%s\n' "${env_keys[i]}" "${env_values[i]}"
+    printf '# Written by jobworkerp-host.sh, which rewrites it on every run: put the\n'
+    printf '# settings of this host in jobworkerp.local.env, which it keeps.\n'
+    for ((i = 0; i < ${#generated_values[@]}; i++)); do
+      printf '%s=%s\n' "${env_keys[i]}" "${generated_values[i]}"
     done
     # jobworkerp reads the token file only when it starts. With the file's
     # checksum here, a new token in the same file changes the env file, so a
@@ -590,8 +657,26 @@ write_env_file() {
     [[ -z "${join_token_file}" ]] \
       || printf '# join token file sha256: %s\n' "$(sha256_of "${join_token_file}")"
   } >"${tmp}"
+  # Earlier versions of this script left the env file as the place for edits
+  # by hand, so the previous content is kept whenever it changes.
+  if [[ -f "${env_file}" ]] && ! cmp -s "${env_file}" "${tmp}"; then
+    write_atomically "${env_file}.bak" <"${env_file}"
+    log "Saved the previous ${env_file} as ${env_file}.bak"
+  fi
   mv "${tmp}" "${env_file}"
   log "Wrote ${env_file}"
+}
+
+# write_host_env_template: an empty host settings file to edit, unless there
+# is one.
+write_host_env_template() {
+  [[ ! -e "${host_env_file}" ]] || return 0
+  write_atomically "${host_env_file}" <<'EOF'
+# Settings of this host for jobworkerp, one KEY=VALUE per line. They override
+# jobworkerp.env, and jobworkerp-host.sh never rewrites this file. Values are
+# one line, without quotes or backslashes, as systemd reads them as well.
+EOF
+  log "Wrote ${host_env_file} for the settings of this host"
 }
 
 prepare_work_dir() {
@@ -638,6 +723,7 @@ After=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=${env_file}
+EnvironmentFile=-${host_env_file}
 WorkingDirectory=${work_dir}
 ExecStart="${prefix}/current/all-in-one"
 Restart=on-failure
@@ -657,15 +743,19 @@ state_fingerprint() {
   {
     readlink "${prefix}/current" 2>/dev/null || true
     cat "${env_file}" 2>/dev/null || true
+    cat "${host_env_file}" 2>/dev/null || true
     cat "${units}/${UNIT_NAME}" 2>/dev/null || true
   } | cksum
 }
 
-# install_unit <work dir> <state before>: a running service is restarted only
-# when the version, the settings or the unit changed, so running it again
-# does not interrupt the jobs in progress.
+# install_unit <work dir>: a running service is restarted only when the
+# version, the settings or the unit differ from those it was last (re)started
+# with here, so running it again does not interrupt the jobs in progress. The
+# host settings are edited before a run, so comparing the state before and
+# after the run would miss them. A restart by hand in between is not seen, and
+# costs one more restart.
 install_unit() {
-  local work_dir=$1 before=$2 unit systemctl=(systemctl)
+  local work_dir=$1 unit state systemctl=(systemctl)
   unit="${units}/${UNIT_NAME}"
   mkdir -p "$(dirname "${unit}")" || die "cannot create $(dirname "${unit}")"
   if ! unit_content "${work_dir}" >"${unit}.tmp" || ! mv "${unit}.tmp" "${unit}"; then
@@ -676,36 +766,38 @@ install_unit() {
   [[ "${systemd_user}" -eq 0 ]] || systemctl+=(--user)
   "${systemctl[@]}" daemon-reload
   "${systemctl[@]}" enable "${UNIT_NAME}"
-  if [[ "$(state_fingerprint)" != "${before}" ]]; then
+  state=$(state_fingerprint)
+  if [[ "${state}" != "$(cat "${applied_state_file}" 2>/dev/null || true)" ]]; then
     "${systemctl[@]}" restart "${UNIT_NAME}"
   else
     "${systemctl[@]}" start "${UNIT_NAME}"
   fi
+  printf '%s\n' "${state}" | write_atomically "${applied_state_file}"
   log "jobworkerp is running as ${UNIT_NAME}; see: ${systemctl[*]} status ${UNIT_NAME}"
 }
 
 main() {
-  local work_dir before=
+  local work_dir
   parse_args "$@"
   validate_args
   resolve_paths
   work_dir="${prefix}/work"
-  env_file="${prefix}/jobworkerp.env"
   detect_target
   validate_systemd
+  # Before anything is created, so that a refused version or setting leaves
+  # nothing; the version comes first, as it decides the plugin install.
+  resolve_version
+  decide_plugin_install
   build_env "${work_dir}"
 
-  # Before anything is created, so that a refused version leaves nothing.
-  resolve_version
-  check_plugin_install_version
   mkdir -p "${prefix}"
-  [[ "${systemd}" -eq 0 ]] || before=$(state_fingerprint)
   install_version
   prepare_work_dir "${work_dir}"
   write_env_file
+  write_host_env_template
 
   if [[ "${systemd}" -eq 1 ]]; then
-    install_unit "${work_dir}" "${before}"
+    install_unit "${work_dir}"
   elif [[ "${no_start}" -eq 0 ]]; then
     start_foreground "${work_dir}"
   fi

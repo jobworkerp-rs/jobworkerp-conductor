@@ -93,6 +93,7 @@ fn to_check_request(request: CheckReadinessRequest) -> Result<CheckRequest, Stri
     let target = match request.target.ok_or("target is required")? {
         check_readiness_request::Target::Worker(worker) => CheckTarget::Worker {
             name: worker.worker_name,
+            using: worker.r#using,
         },
         check_readiness_request::Target::Workflow(workflow) => CheckTarget::WorkflowUrl {
             url: workflow.workflow_url,
@@ -142,6 +143,7 @@ fn to_response(report: model::ReadinessReport) -> CheckReadinessResponse {
                 code: match n.code {
                     model::NoticeCode::LocalWorkflowPath => NoticeCode::LocalWorkflowPath,
                     model::NoticeCode::DefinitionUnavailable => NoticeCode::DefinitionUnavailable,
+                    model::NoticeCode::WorkflowSourceRejected => NoticeCode::WorkflowSourceRejected,
                 } as i32,
                 detail: n.detail,
             })
@@ -312,7 +314,8 @@ mod tests {
         assert_eq!(
             check.target,
             CheckTarget::Worker {
-                name: "w".to_string()
+                name: "w".to_string(),
+                using: None,
             }
         );
         assert_eq!(check.server_ids, ids(&[1, 2]));
@@ -321,6 +324,21 @@ mod tests {
             Some(JobworkerpServerId { value: 2 })
         );
         assert_eq!(check.source_candidate_server_ids, ids(&[3]));
+    }
+
+    #[test]
+    fn the_method_of_a_worker_target_is_kept() {
+        let mut request = worker_request("w", &[1]);
+        if let Some(check_readiness_request::Target::Worker(worker)) = request.target.as_mut() {
+            worker.r#using = Some("create".to_string());
+        }
+        assert_eq!(
+            to_check_request(request).unwrap().target,
+            CheckTarget::Worker {
+                name: "w".to_string(),
+                using: Some("create".to_string()),
+            }
+        );
     }
 
     #[test]
@@ -446,10 +464,16 @@ mod tests {
                 task_path: "do[1].b".to_string(),
                 expression: "${ $x }".to_string(),
             }],
-            notices: vec![model::TargetNotice {
-                code: model::NoticeCode::LocalWorkflowPath,
-                detail: Some("/a.yaml".to_string()),
-            }],
+            notices: vec![
+                model::TargetNotice {
+                    code: model::NoticeCode::LocalWorkflowPath,
+                    detail: Some("/a.yaml".to_string()),
+                },
+                model::TargetNotice {
+                    code: model::NoticeCode::WorkflowSourceRejected,
+                    detail: Some("worker 'w': rejected".to_string()),
+                },
+            ],
             reference_server_id: Some(JobworkerpServerId { value: 1 }),
         };
         let response = to_response(report);
@@ -487,6 +511,14 @@ mod tests {
         assert_eq!(
             response.notices[0].code,
             NoticeCode::LocalWorkflowPath as i32
+        );
+        assert_eq!(
+            response.notices[1].code,
+            NoticeCode::WorkflowSourceRejected as i32
+        );
+        assert_eq!(
+            response.notices[1].detail.as_deref(),
+            Some("worker 'w': rejected")
         );
     }
 

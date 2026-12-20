@@ -16,6 +16,16 @@ const MAX_DEPTH: usize = 3;
 /// use more than a few.
 const MAX_YAML_ALIASES: usize = 16;
 pub(super) const WORKFLOW_RUNNER: &str = "WORKFLOW";
+/// The WORKFLOW runner's default method, the only one that runs a definition.
+pub(super) const RUN_METHOD: &str = "run";
+/// The spellings of the `workflow_source` oneof and the override flag, as protobuf JSON and as
+/// proto field names.
+const DATA_FIELDS: [&str; 2] = ["workflowData", "workflow_data"];
+const URL_FIELDS: [&str; 2] = ["workflowUrl", "workflow_url"];
+const OVERRIDE_FIELDS: [&str; 2] = [
+    "allowWorkflowSourceOverride",
+    "allow_workflow_source_override",
+];
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) enum Source {
@@ -43,7 +53,92 @@ struct Nested {
 struct Walk {
     requirements: Vec<Requirement>,
     unresolved: Vec<UnresolvedDependency>,
+    notices: Vec<TargetNotice>,
     nested: Vec<Nested>,
+}
+
+/// Which definition a WORKFLOW runner job runs. Mirrors jobworkerp (0.29.0 and later): a
+/// definition fixed in the settings may be replaced by the arguments only when the settings
+/// allow it; otherwise the job fails before any definition is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SourceChoice {
+    Settings,
+    Arguments,
+    Rejected,
+    Missing,
+}
+
+/// The choice for a job whose runner settings and `WorkflowRunArgs` are these.
+pub(super) fn choose_source_for(
+    settings: Option<&Value>,
+    arguments: Option<&Value>,
+) -> SourceChoice {
+    choose_source(
+        has_definition(settings),
+        has_definition(arguments),
+        allows_source_override(settings),
+    )
+}
+
+fn choose_source(in_settings: bool, in_arguments: bool, allow_override: bool) -> SourceChoice {
+    match (in_settings, in_arguments) {
+        (true, true) if allow_override => SourceChoice::Arguments,
+        (true, true) => SourceChoice::Rejected,
+        (true, false) => SourceChoice::Settings,
+        (false, true) => SourceChoice::Arguments,
+        (false, false) => SourceChoice::Missing,
+    }
+}
+
+fn first_field<'a>(holder: &'a Value, names: [&str; 2]) -> Option<&'a Value> {
+    names
+        .iter()
+        .find_map(|name| holder.get(*name).filter(|value| !value.is_null()))
+}
+
+/// Whether the settings or arguments set the `workflow_source` oneof, whatever its value: an
+/// empty URL still counts, as jobworkerp sees the field as set.
+fn has_definition(holder: Option<&Value>) -> bool {
+    holder.is_some_and(|holder| {
+        first_field(holder, DATA_FIELDS)
+            .or_else(|| first_field(holder, URL_FIELDS))
+            .is_some()
+    })
+}
+
+fn allows_source_override(settings: Option<&Value>) -> bool {
+    settings.is_some_and(|settings| {
+        OVERRIDE_FIELDS
+            .iter()
+            .any(|name| settings.get(*name) == Some(&Value::Bool(true)))
+    })
+}
+
+/// The definition the settings or arguments hold, taken as written: for values that come from a
+/// server or a caller rather than from a workflow, so nothing in them is an expression.
+pub(super) fn literal_source(holder: &Value) -> Option<Source> {
+    if let Some(data) = first_field(holder, DATA_FIELDS) {
+        return Some(match data {
+            Value::String(text) => Source::Text(text.clone()),
+            other => Source::Parsed(other.clone()),
+        });
+    }
+    match first_field(holder, URL_FIELDS)? {
+        Value::String(url) if !url.is_empty() => Some(Source::Url(url.clone())),
+        _ => None,
+    }
+}
+
+/// `whose` names the job, so that the detail reads alone (clients that do not know the code
+/// show the detail only).
+pub(super) fn source_rejected(whose: &str) -> TargetNotice {
+    TargetNotice {
+        code: NoticeCode::WorkflowSourceRejected,
+        detail: Some(format!(
+            "{whose}: the arguments name a workflow while the settings fix one without \
+             allow_workflow_source_override, so jobworkerp (0.29.0 and later) fails the job"
+        )),
+    }
 }
 
 /// What the definition (and the workflows it runs) needs. `input` is the workflow's
@@ -92,6 +187,7 @@ pub(crate) async fn analyze(
         };
         analysis.requirements.extend(walk.requirements);
         analysis.unresolved.extend(walk.unresolved);
+        analysis.notices.extend(walk.notices);
         for nested in walk.nested {
             if depth < MAX_DEPTH {
                 let prefix = format!("{} > ", nested.task_path);
@@ -412,29 +508,30 @@ impl Step<'_, '_> {
         }
     }
 
-    /// A WORKFLOW runner job: jobworkerp takes the definition from the arguments only when they
-    /// carry an `input`; otherwise it wraps the whole arguments as the input and uses the
-    /// definition of the settings.
+    /// A WORKFLOW runner job: the arguments are `WorkflowRunArgs` only when they carry an
+    /// `input`; otherwise jobworkerp wraps them whole as the input. The definition is then
+    /// chosen by [`choose_source_for`].
     fn workflow_runner_call(&mut self, settings: Option<&Value>, arguments: Option<&Value>) {
-        let has_input = arguments.and_then(|a| a.get("input")).is_some();
-        let from_arguments = has_input.then(|| self.definition_in(arguments)).flatten();
-        let source = match from_arguments {
-            Some(source) => Some(source),
-            None => self.definition_in(settings),
+        let run_args = arguments.filter(|a| a.get("input").is_some());
+        let source = match choose_source_for(settings, run_args) {
+            SourceChoice::Settings => self.definition_in(settings),
+            SourceChoice::Arguments => self.definition_in(run_args),
+            SourceChoice::Rejected => {
+                self.walk.notices.push(source_rejected(self.path));
+                return;
+            }
+            SourceChoice::Missing => None,
         };
-        let input = if has_input {
-            arguments
-                .and_then(|a| a.get("input"))
+        let input = match (run_args, arguments) {
+            (Some(run_args), _) => run_args
+                .get("input")
                 .and_then(|v| resolve_deep(v, self.context.input))
                 .map(|input| match input {
                     Value::String(text) => json_or_text(&text),
                     other => other,
-                })
-        } else {
-            match arguments {
-                Some(arguments) => resolve_deep(arguments, self.context.input),
-                None => Some(Value::Null),
-            }
+                }),
+            (None, Some(arguments)) => resolve_deep(arguments, self.context.input),
+            (None, None) => Some(Value::Null),
         };
         self.nested(source, input);
     }
@@ -453,8 +550,7 @@ impl Step<'_, '_> {
 
     fn definition_in(&mut self, holder: Option<&Value>) -> Option<Source> {
         let holder = holder?;
-        let field = |names: [&str; 2]| names.iter().find_map(|name| holder.get(*name));
-        if let Some(data) = field(["workflowData", "workflow_data"]) {
+        if let Some(data) = first_field(holder, DATA_FIELDS) {
             return match data {
                 Value::String(_) => match resolve(data, self.context.input) {
                     Resolution::Value(Value::String(text)) => Some(Source::Text(text)),
@@ -467,7 +563,7 @@ impl Step<'_, '_> {
                 other => Some(Source::Parsed(other.clone())),
             };
         }
-        let url = field(["workflowUrl", "workflow_url"])?;
+        let url = first_field(holder, URL_FIELDS)?;
         match resolve(url, self.context.input) {
             Resolution::Value(Value::String(url)) if !url.is_empty() => Some(Source::Url(url)),
             Resolution::Value(_) => None,
@@ -836,18 +932,156 @@ do:
             .any(|u| u.task_path == "do[1].unknownChild > do[0].inner"));
     }
 
+    fn required_workers(analysis: &Analysis) -> Vec<String> {
+        needs(analysis)
+            .into_iter()
+            .filter_map(|(need, _)| match need {
+                Need::Worker(name) => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rejections(analysis: &Analysis) -> Vec<String> {
+        analysis
+            .notices
+            .iter()
+            .filter(|n| n.code == NoticeCode::WorkflowSourceRejected)
+            .map(|n| n.detail.clone().unwrap_or_default())
+            .collect()
+    }
+
+    #[test]
+    fn the_source_is_chosen_as_jobworkerp_chooses_it() {
+        use SourceChoice::*;
+        for allow in [false, true] {
+            assert_eq!(choose_source(true, false, allow), Settings);
+            assert_eq!(choose_source(false, true, allow), Arguments);
+            assert_eq!(choose_source(false, false, allow), Missing);
+        }
+        assert_eq!(choose_source(true, true, false), Rejected);
+        assert_eq!(choose_source(true, true, true), Arguments);
+    }
+
+    #[test]
+    fn only_a_true_flag_in_either_spelling_allows_the_override() {
+        for (settings, allowed) in [
+            (json!({"allowWorkflowSourceOverride": true}), true),
+            (json!({"allow_workflow_source_override": true}), true),
+            (json!({"allowWorkflowSourceOverride": false}), false),
+            (json!({"allowWorkflowSourceOverride": "true"}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(
+                allows_source_override(Some(&settings)),
+                allowed,
+                "{settings}"
+            );
+        }
+        assert!(!allows_source_override(None));
+    }
+
+    #[test]
+    fn a_literal_source_is_taken_as_written() {
+        let cases = [
+            (
+                json!({"workflowData": "do: []"}),
+                Some(Source::Text("do: []".to_string())),
+            ),
+            (
+                json!({"workflow_data": {"do": []}}),
+                Some(Source::Parsed(json!({"do": []}))),
+            ),
+            (
+                json!({"workflowUrl": "https://x/w.yaml"}),
+                Some(Source::Url("https://x/w.yaml".to_string())),
+            ),
+            (
+                json!({"workflow_url": "https://x/w.yaml"}),
+                Some(Source::Url("https://x/w.yaml".to_string())),
+            ),
+            // Data wins over a URL, as only one of the oneof can be set.
+            (
+                json!({"workflowData": "do: []", "workflowUrl": "https://x/w.yaml"}),
+                Some(Source::Text("do: []".to_string())),
+            ),
+            // An empty URL is set but names nothing to fetch.
+            (json!({"workflowUrl": ""}), None),
+            (json!({"workflowUrl": null, "workflowData": null}), None),
+            (
+                json!({"workflowSource": {"workflowUrl": "https://x/w.yaml"}}),
+                None,
+            ),
+            (json!({}), None),
+        ];
+        for (holder, expected) in cases {
+            assert_eq!(literal_source(&holder), expected, "{holder}");
+        }
+    }
+
+    #[test]
+    fn a_definition_is_any_non_null_workflow_field() {
+        for holder in [
+            json!({"workflowData": "do: []"}),
+            json!({"workflow_data": "do: []"}),
+            json!({"workflowUrl": "https://x/w.yaml"}),
+            json!({"workflow_url": ""}),
+        ] {
+            assert!(has_definition(Some(&holder)), "{holder}");
+        }
+        for holder in [
+            json!({}),
+            json!({"workflowData": null}),
+            json!({"workflowContext": "{}"}),
+            // The oneof's name is not a JSON field: the client drops it when encoding.
+            json!({"workflowSource": {"workflowUrl": "https://x/w.yaml"}}),
+            json!({"workflow_source": {"workflow_url": "https://x/w.yaml"}}),
+        ] {
+            assert!(!has_definition(Some(&holder)), "{holder}");
+        }
+        assert!(!has_definition(None));
+    }
+
     #[tokio::test]
-    async fn a_workflow_runner_call_follows_jobworkerps_argument_rule() {
+    async fn a_workflow_runner_call_follows_jobworkerps_source_rule() {
         let definition = r#"
 do:
-  - withInput:
+  - rejected:
       run:
         runner:
           name: WORKFLOW
-          settings: { workflowData: "do: [ { s: { run: { worker: { name: from-settings, arguments: {} } } } } ]" }
+          settings: { workflowData: "do: [ { s: { run: { worker: { name: from-settings-1, arguments: {} } } } } ]" }
+          arguments:
+            workflowData: "do: [ { a: { run: { worker: { name: from-args-1, arguments: {} } } } } ]"
+            input: '{}'
+  - rejectedByFalse:
+      run:
+        runner:
+          name: WORKFLOW
+          settings:
+            workflowData: "do: [ { s: { run: { worker: { name: from-settings-2, arguments: {} } } } } ]"
+            allowWorkflowSourceOverride: false
+          arguments:
+            workflowUrl: https://example.com/w.yaml
+            input: '{}'
+  - allowed:
+      run:
+        runner:
+          name: WORKFLOW
+          settings:
+            workflowData: "do: [ { s: { run: { worker: { name: from-settings-3, arguments: {} } } } } ]"
+            allow_workflow_source_override: true
           arguments:
             workflowData: "do: [ { a: { run: { worker: { name: '${ \"from-args-\" + $workflow.input.k }', arguments: {} } } } } ]"
-            input: '{"k": "x"}'
+            input: '{"k": "3"}'
+  - settingsWithoutDefinition:
+      run:
+        runner:
+          name: WORKFLOW
+          settings: { workflowContext: "{}" }
+          arguments:
+            workflowData: "do: [ { a: { run: { worker: { name: from-args-4, arguments: {} } } } } ]"
+            input: '{}'
   - withoutInput:
       run:
         runner:
@@ -855,23 +1089,77 @@ do:
           settings: { workflowData: "do: [ { s: { run: { worker: { name: '${ \"from-settings-\" + $workflow.input.k }', arguments: {} } } } } ]" }
           arguments:
             workflowData: "do: [ { a: { run: { worker: { name: ignored, arguments: {} } } } } ]"
-            k: y
+            k: "5"
 "#;
         let analysis = analyze_text(definition, None).await;
-        let workers: Vec<String> = needs(&analysis)
-            .into_iter()
-            .filter_map(|(need, _)| match need {
-                Need::Worker(name) => Some(name),
-                _ => None,
-            })
-            .collect();
-        assert!(workers.contains(&"from-args-x".to_string()), "{workers:?}");
+        let workers = required_workers(&analysis);
+        for absent in [
+            "from-settings-1",
+            "from-args-1",
+            "from-settings-2",
+            "from-settings-3",
+            "ignored",
+        ] {
+            assert!(
+                !workers.contains(&absent.to_string()),
+                "{absent}: {workers:?}"
+            );
+        }
+        for present in ["from-args-3", "from-args-4", "from-settings-5"] {
+            assert!(
+                workers.contains(&present.to_string()),
+                "{present}: {workers:?}"
+            );
+        }
+        // The rejected URL is not fetched: no notice says it could not be read.
         assert!(
-            workers.contains(&"from-settings-y".to_string()),
-            "{workers:?}"
+            !analysis
+                .notices
+                .iter()
+                .any(|n| n.code == NoticeCode::DefinitionUnavailable),
+            "{:?}",
+            analysis.notices
         );
-        assert!(!workers.contains(&"from-settings".to_string()));
-        assert!(!workers.contains(&"ignored".to_string()));
+        let rejected = rejections(&analysis);
+        assert_eq!(rejected.len(), 2, "{rejected:?}");
+        assert!(
+            rejected.iter().any(|d| d.starts_with("do[0].rejected:")),
+            "{rejected:?}"
+        );
+        assert!(
+            rejected
+                .iter()
+                .any(|d| d.starts_with("do[1].rejectedByFalse:")),
+            "{rejected:?}"
+        );
+        assert!(rejected
+            .iter()
+            .all(|d| d.contains("allow_workflow_source_override")));
+    }
+
+    #[tokio::test]
+    async fn a_rejection_in_a_nested_workflow_names_its_task_path() {
+        let definition = r#"
+do:
+  - outer:
+      run:
+        workflow:
+          workflowData: |
+            do:
+              - inner:
+                  run:
+                    runner:
+                      name: WORKFLOW
+                      settings: { workflowUrl: https://example.com/s.yaml }
+                      arguments: { workflowUrl: https://example.com/a.yaml, input: '{}' }
+"#;
+        let analysis = analyze_text(definition, None).await;
+        let rejected = rejections(&analysis);
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert!(
+            rejected[0].starts_with("do[0].outer > do[0].inner:"),
+            "{rejected:?}"
+        );
     }
 
     #[tokio::test]

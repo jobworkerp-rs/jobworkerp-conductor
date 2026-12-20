@@ -279,6 +279,11 @@ A schedule runs on several jobworkerp servers:
   warnings only, since a host may deliberately set a value of its own. The check
   never blocks a firing; runner settings are not returned, only digests that
   match within one response.
+  It also notices args that would replace a workflow fixed in a WORKFLOW
+  worker's settings (including the worker the conductor UI keeps for an inline
+  definition) without `allow_workflow_source_override`: jobworkerp 0.29.0 and
+  later fail such jobs. Older jobworkerp still lets the args replace the
+  workflow, so the notice does not apply to them.
 - `TargetReadinessService.SyncWorker` registers a server's worker on other
   servers, or aligns theirs with it, matching the runner by name. The runner
   settings are copied whole, so values a host keeps on purpose are overwritten
@@ -404,7 +409,7 @@ start it.
 | `delete_worker` | Delete a worker from a server. |
 | `get_execution` | State and result of an execution. |
 | `cancel_execution` | Cancel an execution queued with `wait: false`. |
-| `check_readiness` | Per server, whether a worker or a workflow (by URL) can run there: the workers, runners and channels it needs, including those its tasks use. A missing worker lists the servers that have it. A workflow URL is fetched by conductor, from public addresses only (not loopback, private or link-local ones, and not through a proxy). Nothing is changed. |
+| `check_readiness` | Per server, whether a worker or a workflow (by URL) can run there: the workers, runners and channels it needs, including those its tasks use. A missing worker lists the servers that have it. A workflow URL is fetched by conductor, from public addresses only (not loopback, private or link-local ones, and not through a proxy). Args that replace a workflow fixed in a WORKFLOW worker's settings, which jobworkerp 0.29.0 and later refuse, are reported as a notice. Nothing is changed. |
 | `sync_worker` | Copy a worker from one server to others with its whole definition (settings included, not shown), creating it or replacing theirs; reports per server, and refuses where the worker's channel or runner is missing or the worker runs periodically. |
 | `list_plugins` | The plugins of the plugin registry, with their versions and variants (no URLs). |
 | `check_plugin` | With a plugin: per server, whether it can be installed and which variant would be. Without: what each server has installed, what was installed through conductor, and where they differ. Nothing is changed. |
@@ -516,6 +521,13 @@ bash jobworkerp-host.sh --conductor-url http://conductor.lan:9090 \
   (`--user` for a user unit, `--run-as` for the user of a system unit) and
   restarts it when the version or the settings change; `--no-start` only
   installs and configures.
+- The env file is rewritten on every run. Keep the settings of one host in
+  `<prefix>/jobworkerp.local.env` instead (see
+  [Settings of one host](#settings-of-one-host)).
+- jobworkerp logs to stdout at INFO (`RUST_LOG=info`), one JSON object per
+  line, so that journald and log files keep each event on one line. Set
+  `LOG_USE_JSON=false` for the multi-line text format, easier to read in a
+  terminal.
 - It refuses settings jobworkerp would silently ignore: `--conductor-url`
   without a join token, a token file the `--run-as` user cannot read, or only
   some of `--default-concurrency`, `--channels` and `--channel-concurrencies`.
@@ -523,11 +535,14 @@ bash jobworkerp-host.sh --conductor-url http://conductor.lan:9090 \
   can see in `ps`. jobworkerp reads the token file when it starts: after
   changing the token in it, run the script again with `--systemd` (it restarts
   the service), or restart jobworkerp in the foreground.
-- `--enable-plugin-install` lets jobworkerp accept plugins sent over gRPC
-  (`PluginService`, jobworkerp 0.27.0 or later; an older `--version` is
-  refused) and keeps them in `<prefix>/work/installed-plugins`. A plugin is
-  code jobworkerp loads with the rights of its user, and anyone who reaches
-  the gRPC port can send one, so keep the port on a trusted network.
+- jobworkerp accepts plugins sent over gRPC (`PluginService`, jobworkerp
+  0.27.0 or later) and keeps them in `<prefix>/work/installed-plugins`, so
+  that conductor can [install plugins](#installing-plugins) on the host.
+  `--disable-plugin-install` turns this off. An older `--version` leaves it
+  off with a notice; with `--enable-plugin-install` it is refused instead. A
+  plugin is code jobworkerp loads with the rights of its user, and anyone who
+  reaches the gRPC port can send one, as they can already run any command
+  there, so keep the port on a trusted network.
 - Supported hosts: Linux x86_64/aarch64 with glibc 2.39 or later (Ubuntu
   24.04, Debian 13) and macOS arm64. Run `bash jobworkerp-host.sh --help` for
   every option.
@@ -541,8 +556,8 @@ it as root lets agents maintain the host, and also do anything on it; use
 Run the script again with every option, the changed ones and the others: the
 env file is written from the options of that run only, so an option left out
 is dropped. With `--systemd` the service is restarted when the version, the
-settings or the unit changed; in the foreground, stop jobworkerp and run the
-script again.
+settings or the unit differ from those of its last (re)start by the script;
+in the foreground, stop jobworkerp and run the script again.
 
 - **Another conductor:** change `--conductor-url`, and the join token if the
   new conductor has another one. On the restart jobworkerp unregisters from
@@ -553,10 +568,35 @@ script again.
 - **No conductor:** leave out `--conductor-url` and the other registration
   options.
 - The workers, the SQLite database and the plugins under `<prefix>/work` are
-  kept.
+  kept, and so is `<prefix>/jobworkerp.local.env` (see below).
 
 jobworkerp waits for running jobs when it stops, but systemd kills it after
 its stop timeout (90 seconds by default), so a restart can end a longer job.
+
+#### Settings of one host
+
+`<prefix>/jobworkerp.local.env` holds settings that the options do not give,
+such as values tuned for one host. The script creates it empty (mode 600) on
+the first run and never rewrites it, so the settings survive running the
+script again, for example to upgrade jobworkerp. Write one `KEY=VALUE` per
+line (`#` starts a comment); a value is one line, without quotes or
+backslashes, since systemd reads the file too.
+
+```bash
+# Debug logs: jobworkerp filters by both (the script writes RUST_LOG=info)
+printf 'LOG_LEVEL=debug\nRUST_LOG=debug,h2=info,sqlx=info\n' >>~/.local/share/jobworkerp/jobworkerp.local.env
+systemctl --user restart jobworkerp.service   # or run the script again
+```
+
+- Its settings override the options, `--env-file` and `--env`; the script
+  names each option it overrides. jobworkerp reads it at every start (the
+  unit and the launchd agent below read it after `jobworkerp.env`), so a
+  restart applies a change. Running the script checks it like the options,
+  and with `--systemd` restarts the service when it changed.
+- When the script finds `jobworkerp.env` changed, for example edited by hand
+  as earlier versions of the script required, it keeps the previous content
+  in `jobworkerp.env.bak` (mode 600) before rewriting it. Move the settings
+  you need from there to `jobworkerp.local.env`.
 
 #### Starting at login on macOS (launchd)
 
@@ -584,7 +624,7 @@ replaced by your user name (launchd does not expand `~`):
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>cd "$0/work" || exit 1; while IFS= read -r l; do case "$l" in ""|\#*) ;; *) export "$l" ;; esac; done &lt; "$0/jobworkerp.env"; exec "$0/current/all-in-one"</string>
+    <string>cd "$0/work" || exit 1; for f in "$0/jobworkerp.env" "$0/jobworkerp.local.env"; do [ -f "$f" ] || continue; while IFS= read -r l || [ -n "$l" ]; do case "$l" in ""|\#*) ;; *) export "$l" ;; esac; done &lt; "$f"; done; exec "$0/current/all-in-one"</string>
     <string>/Users/&lt;user&gt;/.local/share/jobworkerp</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -595,9 +635,10 @@ replaced by your user name (launchd does not expand `~`):
 </plist>
 ```
 
-The agent exports each line of `jobworkerp.env` (skipping comments) before
-starting jobworkerp, so the env file stays the only place of the settings. It
-restarts jobworkerp when it fails, like `Restart=on-failure`.
+The agent exports each line of `jobworkerp.env` and then of
+`jobworkerp.local.env` (skipping comments) before starting jobworkerp, so the
+settings stay in those two files, as with systemd. It restarts jobworkerp
+when it fails, like `Restart=on-failure`.
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.jobworkerp.host.plist  # start, and at every login
@@ -617,10 +658,9 @@ key, and use `sudo launchctl bootstrap system <plist>`.
 conductor installs runner plugins listed in a plugin registry (a JSON index;
 by default the official one) on jobworkerp servers that accept them: jobworkerp
 0.27.0 or later with `PLUGIN_INSTALL_ENABLED=true` and `PLUGIN_INSTALL_DIR`.
-`jobworkerp-host.sh --enable-plugin-install` (see
-[Starting jobworkerp on a host](#starting-jobworkerp-on-a-host)) and
-`JW_PLUGIN_INSTALL_ENABLED=true` in the [all-in-one image](#all-in-one-image)
-set these. A plugin is code jobworkerp loads with the rights of its user, and
+`jobworkerp-host.sh` sets these by default (see
+[Starting jobworkerp on a host](#starting-jobworkerp-on-a-host)), and so does
+`JW_PLUGIN_INSTALL_ENABLED=true` in the [all-in-one image](#all-in-one-image). A plugin is code jobworkerp loads with the rights of its user, and
 jobworkerp's gRPC port has no authentication: enable it only where that port
 is on a trusted network.
 

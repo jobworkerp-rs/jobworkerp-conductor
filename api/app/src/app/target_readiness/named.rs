@@ -35,7 +35,11 @@ impl NamedCheckRequest {
             (Some(_), None) if self.channel.is_some() => Err(invalid_argument(
                 "channel applies to a workflow_url; a worker runs on its own channel".to_string(),
             )),
-            (Some(name), None) => Ok(CheckTarget::Worker { name: name.clone() }),
+            (Some(name), None) => Ok(CheckTarget::Worker {
+                name: name.clone(),
+                // The MCP tool runs functions by name; it does not choose a method.
+                using: None,
+            }),
             (None, Some(url)) => Ok(CheckTarget::WorkflowUrl {
                 url: url.clone(),
                 channel: self.channel.clone(),
@@ -270,7 +274,8 @@ mod tests {
         assert_eq!(
             worker.target().unwrap(),
             CheckTarget::Worker {
-                name: "w".to_string()
+                name: "w".to_string(),
+                using: None,
             }
         );
         let url =

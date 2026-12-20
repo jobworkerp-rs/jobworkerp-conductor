@@ -10,6 +10,8 @@ use serde::Serialize;
 pub enum CheckTarget {
     Worker {
         name: String,
+        /// The method the job calls; None is the runner's default (`run` for WORKFLOW).
+        using: Option<String>,
     },
     WorkflowUrl {
         url: String,
@@ -200,6 +202,9 @@ pub struct UnresolvedDependency {
 pub enum NoticeCode {
     LocalWorkflowPath,
     DefinitionUnavailable,
+    /// The arguments replace a workflow that the worker's settings fix without allowing it,
+    /// so jobworkerp fails the job.
+    WorkflowSourceRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]

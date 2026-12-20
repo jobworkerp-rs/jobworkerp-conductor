@@ -188,6 +188,9 @@ enum NoticeCode {
   NOTICE_CODE_LOCAL_WORKFLOW_PATH = 1;
   // The definition could not be fetched or parsed; its dependencies were not judged.
   NOTICE_CODE_DEFINITION_UNAVAILABLE = 2;
+  // The arguments replace a workflow that the WORKFLOW worker's settings fix, and the settings
+  // do not set allow_workflow_source_override: jobworkerp (0.29.0 and later) fails the job.
+  NOTICE_CODE_WORKFLOW_SOURCE_REJECTED = 3;
 }
 
 message TargetNotice {

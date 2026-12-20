@@ -41,7 +41,10 @@ use shared::validation::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use workflow_deps::{analyze, Analysis, Source, WORKFLOW_RUNNER};
+use workflow_deps::{
+    analyze, choose_source_for, literal_source, source_rejected, Analysis, Source, SourceChoice,
+    RUN_METHOD, WORKFLOW_RUNNER,
+};
 
 /// How long one server may take to answer each round of questions; a stopped host must not
 /// hold the whole check, which a person waits for while editing.
@@ -165,7 +168,7 @@ fn check_sync_shape(request: &SyncRequest) -> Result<()> {
 fn check_request_shape(request: &CheckRequest) -> Result<()> {
     let empty = |field: &str| Err(invalid_argument(format!("{field} must not be empty")));
     match &request.target {
-        CheckTarget::Worker { name } if name.trim().is_empty() => return empty("worker_name"),
+        CheckTarget::Worker { name, .. } if name.trim().is_empty() => return empty("worker_name"),
         CheckTarget::WorkflowUrl { url, .. } if url.trim().is_empty() => {
             return empty("workflow_url")
         }
@@ -296,13 +299,13 @@ impl TargetReadinessAppImpl {
     ) -> Result<ReadinessReport> {
         check_request_shape(&request)?;
         let target_worker = match &request.target {
-            CheckTarget::Worker { name } => Some(name.as_str()),
+            CheckTarget::Worker { name, .. } => Some(name.as_str()),
             _ => None,
         };
 
         // A workflow target's definition does not depend on the servers: read it meanwhile.
         let early_definition = match target_worker {
-            None => target_definition(&request, None),
+            None => Some(target_definition(&request, None)),
             Some(_) => None,
         };
         // Round 1: channels and the target worker.
@@ -325,7 +328,7 @@ impl TargetReadinessAppImpl {
         let (mut asked, early_analysis): (Asked, Option<Analysis>) =
             tokio::join!(round_one, async {
                 match early_definition {
-                    Some(definition) => Some(read_definition(definition, fetcher).await),
+                    Some(definition) => Some(analyze_target(definition, fetcher).await),
                     None => None,
                 }
             });
@@ -338,10 +341,13 @@ impl TargetReadinessAppImpl {
         let mut requirements = target_requirements(&request.target);
         let mut analysis = match early_analysis {
             Some(analysis) => analysis,
-            None => match target_definition(&request, reference_worker.as_ref()) {
-                Some(definition) => read_definition(definition, fetcher).await,
-                None => Analysis::default(),
-            },
+            None => {
+                analyze_target(
+                    target_definition(&request, reference_worker.as_ref()),
+                    fetcher,
+                )
+                .await
+            }
         };
         requirements.append(&mut analysis.requirements);
 
@@ -455,6 +461,20 @@ impl TargetReadinessAppImpl {
     }
 }
 
+/// The definition the target runs, if any, or why jobworkerp would refuse to run it.
+type TargetDefinition = std::result::Result<Option<(Source, Option<Value>)>, TargetNotice>;
+
+async fn analyze_target(definition: TargetDefinition, fetcher: &DefinitionFetcher) -> Analysis {
+    match definition {
+        Ok(Some(definition)) => read_definition(definition, fetcher).await,
+        Ok(None) => Analysis::default(),
+        Err(notice) => Analysis {
+            notices: vec![notice],
+            ..Default::default()
+        },
+    }
+}
+
 async fn read_definition(
     (source, input): (Source, Option<Value>),
     fetcher: &DefinitionFetcher,
@@ -511,7 +531,7 @@ fn choose_reference(
 /// What the target itself needs, whatever its definition uses.
 fn target_requirements(target: &CheckTarget) -> Vec<Requirement> {
     match target {
-        CheckTarget::Worker { name } => vec![Requirement::new(
+        CheckTarget::Worker { name, .. } => vec![Requirement::new(
             Need::Worker(name.clone()),
             IssueOrigin::Target,
             None,
@@ -533,52 +553,64 @@ fn target_requirements(target: &CheckTarget) -> Vec<Requirement> {
     }
 }
 
+/// How a rejection names the worker the conductor UI keeps for an inline definition.
+const MANAGED_WORKER: &str = "the conductor UI's managed worker";
+
 /// The definition the target runs, with its `$workflow.input`: a worker's only when it is a
-/// WORKFLOW worker, as the reference server defines it.
+/// WORKFLOW worker running its `run` method, as the reference server defines it.
 fn target_definition(
     request: &CheckRequest,
     reference_worker: Option<&WorkerFacts>,
-) -> Option<(Source, Option<Value>)> {
-    let args = request.args.as_deref().map(json_or_text);
+) -> TargetDefinition {
+    let args = || request.args.as_deref().map(json_or_text);
     match &request.target {
-        CheckTarget::Worker { name } => reference_worker
-            .filter(|worker| worker.runner_name == WORKFLOW_RUNNER)
-            .and_then(|worker| workflow_worker_definition(name, worker, args)),
-        CheckTarget::WorkflowUrl { url, .. } => Some((Source::Url(url.clone()), args)),
-        CheckTarget::InlineWorkflow { definition, .. } => {
-            Some((Source::Text(definition.clone()), args))
-        }
+        CheckTarget::Worker { name, using } => match reference_worker {
+            Some(worker)
+                if worker.runner_name == WORKFLOW_RUNNER
+                    && using.as_deref().is_none_or(|method| method == RUN_METHOD) =>
+            {
+                workflow_worker_definition(
+                    &format!("worker '{name}'"),
+                    worker.settings_json.as_ref(),
+                    args(),
+                )
+            }
+            _ => Ok(None),
+        },
+        CheckTarget::WorkflowUrl { url, .. } => Ok(Some((Source::Url(url.clone()), args()))),
+        // The conductor UI stores the definition as the settings of a WORKFLOW worker of its own,
+        // without allowing the override, and runs that worker.
+        CheckTarget::InlineWorkflow { definition, .. } => workflow_worker_definition(
+            MANAGED_WORKER,
+            Some(&serde_json::json!({ "workflowData": definition })),
+            args(),
+        ),
     }
 }
 
-/// A WORKFLOW worker runs the definition its args name, else its settings'; its input is what
-/// the enqueue path makes of the args.
+/// A WORKFLOW worker runs the definition chosen by [`choose_source_for`] between its settings and
+/// what the enqueue path makes of the args, which also gives its input. `whose` names the
+/// worker in the notice of a rejection.
 fn workflow_worker_definition(
-    name: &str,
-    worker: &WorkerFacts,
+    whose: &str,
+    settings: Option<&Value>,
     args: Option<Value>,
-) -> Option<(Source, Option<Value>)> {
-    let shaped = args.and_then(|args| shape_args_for_workflow_runner(true, name, args).ok());
-    let field = |holder: &Value, names: [&str; 2]| {
-        names
-            .iter()
-            .find_map(|n| holder.get(*n).and_then(Value::as_str).map(str::to_string))
+) -> TargetDefinition {
+    let shaped = args.and_then(|args| shape_args_for_workflow_runner(true, whose, args).ok());
+    let Some(source) = (match choose_source_for(settings, shaped.as_ref()) {
+        SourceChoice::Settings => settings.and_then(literal_source),
+        SourceChoice::Arguments => shaped.as_ref().and_then(literal_source),
+        SourceChoice::Rejected => return Err(source_rejected(whose)),
+        SourceChoice::Missing => None,
+    }) else {
+        return Ok(None);
     };
-    let source_in = |holder: &Value| {
-        field(holder, ["workflowData", "workflow_data"])
-            .map(Source::Text)
-            .or_else(|| field(holder, ["workflowUrl", "workflow_url"]).map(Source::Url))
-    };
-    let source = shaped
-        .as_ref()
-        .and_then(source_in)
-        .or_else(|| worker.settings_json.as_ref().and_then(source_in))?;
     let input = shaped
         .as_ref()
         .and_then(|shaped| shaped.get("input"))
         .and_then(Value::as_str)
         .map(json_or_text);
-    Some((source, input))
+    Ok(Some((source, input)))
 }
 
 async fn probe_base(
@@ -783,6 +815,147 @@ impl Judging<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn workflow_worker(settings: Option<Value>) -> WorkerFacts {
+        WorkerFacts {
+            data: Default::default(),
+            runner_name: WORKFLOW_RUNNER.to_string(),
+            settings_schema: String::new(),
+            settings_json: settings,
+        }
+    }
+
+    fn definition_of(settings: Option<Value>, args: Value) -> TargetDefinition {
+        workflow_worker_definition("worker 'w'", settings.as_ref(), Some(args))
+    }
+
+    fn with_args(target: CheckTarget, args: &str) -> CheckRequest {
+        CheckRequest {
+            args: Some(args.to_string()),
+            ..check_request(target, [1])
+        }
+    }
+
+    #[test]
+    fn a_workflow_worker_runs_the_chosen_definition_with_the_input_the_args_give() {
+        let text = |t: &str| Source::Text(t.to_string());
+        let url = |u: &str| Source::Url(u.to_string());
+        let in_settings = || Some(json!({"workflowData": "do: []"}));
+        let replacing = || json!({"workflow_url": "https://x/w.yaml", "input": "{\"k\": 1}"});
+        let cases = [
+            // Free-form args are wrapped whole as the input.
+            (in_settings(), json!({"k": 1}), text("do: []")),
+            // An input alone keeps the settings definition.
+            (
+                in_settings(),
+                json!({"input": "{\"k\": 1}"}),
+                text("do: []"),
+            ),
+            // Without a settings definition the args' one runs.
+            (None, replacing(), url("https://x/w.yaml")),
+            (Some(json!({})), replacing(), url("https://x/w.yaml")),
+            (
+                Some(json!({"workflowContext": "{}"})),
+                replacing(),
+                url("https://x/w.yaml"),
+            ),
+        ];
+        for (settings, args, source) in cases {
+            assert_eq!(
+                definition_of(settings.clone(), args.clone()),
+                Ok(Some((source, Some(json!({"k": 1}))))),
+                "{settings:?} {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn args_replacing_a_settings_definition_are_rejected_unless_allowed() {
+        let args = json!({"workflowData": "do: [a]", "input": "{}"});
+        for settings in [
+            json!({"workflowUrl": "https://x/s.yaml"}),
+            json!({"workflowUrl": "https://x/s.yaml", "allowWorkflowSourceOverride": false}),
+        ] {
+            let notice = definition_of(Some(settings), args.clone()).unwrap_err();
+            assert_eq!(notice.code, NoticeCode::WorkflowSourceRejected);
+            let detail = notice.detail.unwrap();
+            assert!(detail.starts_with("worker 'w':"), "{detail}");
+            assert!(
+                detail.contains("allow_workflow_source_override"),
+                "{detail}"
+            );
+        }
+        for flag in [
+            "allowWorkflowSourceOverride",
+            "allow_workflow_source_override",
+        ] {
+            let settings = json!({"workflowUrl": "https://x/s.yaml", flag: true});
+            assert_eq!(
+                definition_of(Some(settings), args.clone()),
+                Ok(Some((Source::Text("do: [a]".to_string()), Some(json!({})))))
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_target_follows_the_rule_only_for_the_run_method() {
+        let reference = workflow_worker(Some(json!({"workflowData": "do: []"})));
+        let args = r#"{"workflow_data": "do: [a]", "name": "made"}"#;
+        for using in [None, Some("run")] {
+            let target = CheckTarget::Worker {
+                name: "w".to_string(),
+                using: using.map(str::to_string),
+            };
+            let notice = target_definition(&with_args(target, args), Some(&reference)).unwrap_err();
+            assert_eq!(notice.code, NoticeCode::WorkflowSourceRejected, "{using:?}");
+        }
+        // `create` ignores the settings and makes a worker of the args' definition.
+        let target = CheckTarget::Worker {
+            name: "w".to_string(),
+            using: Some("create".to_string()),
+        };
+        assert_eq!(
+            target_definition(&with_args(target, args), Some(&reference)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn an_inline_workflow_is_judged_as_the_managed_worker_that_runs_it() {
+        let inline = || CheckTarget::InlineWorkflow {
+            definition: "do: []".to_string(),
+            channel: None,
+        };
+        let notice = target_definition(
+            &with_args(
+                inline(),
+                r#"{"workflow_url": "https://x/a.yaml", "input": "{}"}"#,
+            ),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(notice.code, NoticeCode::WorkflowSourceRejected);
+        assert!(notice
+            .detail
+            .unwrap()
+            .starts_with("the conductor UI's managed worker:"));
+        // The managed worker reads WorkflowRunArgs' input, not the whole args.
+        assert_eq!(
+            target_definition(&with_args(inline(), r#"{"input": "{\"k\": 1}"}"#), None),
+            Ok(Some((
+                Source::Text("do: []".to_string()),
+                Some(json!({"k": 1}))
+            )))
+        );
+        assert_eq!(
+            target_definition(&with_args(inline(), r#"{"k": 1}"#), None),
+            Ok(Some((
+                Source::Text("do: []".to_string()),
+                Some(json!({"k": 1}))
+            )))
+        );
+    }
 
     fn sync_request(source: i64, targets: &[i64]) -> SyncRequest {
         SyncRequest {
@@ -814,6 +987,7 @@ mod tests {
     fn worker(name: &str) -> CheckTarget {
         CheckTarget::Worker {
             name: name.to_string(),
+            using: None,
         }
     }
 

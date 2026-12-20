@@ -230,7 +230,7 @@ cron の `job_timeout_sec` は秒単位です。省略時は1200秒、`0` は無
 - 無効なサーバーと削除したサーバーは、発火のたびに除きます。1 台も残らなければ、警告をログに出すだけです。削除したサーバーを含むスケジュールも保存できますが、一覧に新しく足すサーバーは存在している必要があります。
 - サーバーの変更（接続先、有効・無効）は、次の発火から反映されます。再起動は要りません。
 - 実行対象が `worker` のときは、その worker が並べたすべてのサーバーに必要です。
-- `TargetReadinessService.CheckReadiness` で、保存の前に、実行対象が各サーバーで実行できるかを確かめられます。worker、runner、channel がないこと（ワークフローの定義が使うもので、名前が実行時の値によらないものも含む）と、worker の定義が比較の基準のサーバーと違うことを返します。ホストごとにわざと値を変えることがあるので、違いは警告だけです。この確認で発火が止まることはありません。runner の設定は返さず、1 つの応答の中でだけ比べられる digest を返します。
+- `TargetReadinessService.CheckReadiness` で、保存の前に、実行対象が各サーバーで実行できるかを確かめられます。worker、runner、channel がないこと（ワークフローの定義が使うもので、名前が実行時の値によらないものも含む）と、worker の定義が比較の基準のサーバーと違うことを返します。ホストごとにわざと値を変えることがあるので、違いは警告だけです。この確認で発火が止まることはありません。runner の設定は返さず、1 つの応答の中でだけ比べられる digest を返します。WORKFLOW の worker の settings（画面が定義を保存する管理 worker を含む）に workflow があり、`allow_workflow_source_override` がないのに、引数がその workflow を差し替えようとしていれば、そのことも知らせます。jobworkerp 0.29.0 以降はこのジョブを失敗させます。それより古い jobworkerp は引数の workflow で実行するので、この知らせは当てはまりません。
 - `TargetReadinessService.SyncWorker` は、あるサーバーの worker を別のサーバーに登録するか、その定義に合わせます。runner は名前で照合します。runner の設定は丸ごと写るので、ホストごとにわざと変えた値も上書きされます。先のサーバーに worker の channel がないとき、同じ名前の worker が別の runner を使っているとき（`allow_runner_change` がなければ）、runner の設定の schema が違うとき（`accept_settings_schema_difference` がなければ）、周期実行の worker のときは書きません。
 - 投入には 5 秒の上限があるので、応答しないサーバーはそのサーバーだけが失敗します。遅いサーバーでは、上限の後にジョブが投入され、記録は投入の失敗になることがあります。ただし、発火した処理はジョブが終わるまで（job の timeout まで）待ち、前の発火を待たずに次の発火が始まります。間隔の短いスケジュールで応答しないサーバーがあると、処理がたまることがあります。
 - `ExecutionStatusService.TriggerExecution` は、スケジュールの有効なサーバー全部で実行します。`jobworkerp_server_id` を指定すると、そのサーバー（スケジュールのサーバーの 1 つ）だけで実行します。`results` にサーバーごとの結果が入り、`execution_ref_id` と `status` には先頭の結果が入ります。`ReExecute` は元の記録のサーバーだけで実行します。そのサーバーがスケジュールのサーバーでなくなったとき、無効なとき、削除されたときは `FAILED_PRECONDITION` になります。
@@ -316,7 +316,7 @@ grpcurl -plaintext -d "$(jq -n --rawfile t settings.toml \
 | `delete_worker` | server から worker を削除します。 |
 | `get_execution` | 実行の状態と結果。 |
 | `cancel_execution` | `wait: false` で投入した実行を中止します。 |
-| `check_readiness` | worker またはワークフロー（URL）を、server ごとに実行できるかを判定します。要る worker、runner、channel（タスクが使うものを含む）がそろっているかを見ます。worker がなければ、それを持つ server を示します。ワークフローの URL は conductor が取得し、取得先は公開のアドレスに限ります（loopback、プライベート、link-local のアドレスには取得しに行かず、proxy も使いません）。何も変えません。 |
+| `check_readiness` | worker またはワークフロー（URL）を、server ごとに実行できるかを判定します。要る worker、runner、channel（タスクが使うものを含む）がそろっているかを見ます。worker がなければ、それを持つ server を示します。ワークフローの URL は conductor が取得し、取得先は公開のアドレスに限ります（loopback、プライベート、link-local のアドレスには取得しに行かず、proxy も使いません）。WORKFLOW の worker の settings にある workflow を引数が差し替えようとしていれば（jobworkerp 0.29.0 以降は断ります）、そのことも知らせます。何も変えません。 |
 | `sync_worker` | worker を、ある server から別の server へ定義ごと写します（runner の設定も写しますが、中身は見せません）。なければ作り、あれば置き換え、server ごとの結果を返します。worker の channel や runner がない場合と、周期実行の worker は断ります。 |
 | `list_plugins` | プラグインのレジストリにあるプラグインを、版と variant とともに返します（URL は返しません）。 |
 | `check_plugin` | プラグインを指定すると、server ごとに入れられるかと、入る variant を判定します。指定しないと、server ごとに入っているもの、conductor から入れたもの、そのずれを返します。何も変えません。 |
@@ -393,22 +393,37 @@ bash jobworkerp-host.sh --conductor-url http://conductor.lan:9090 \
 
 - jobworkerp のリリース（`--version`、既定は latest）を取得し、展開する前にそのリリースの `SHA256SUMS` で検査します（`--verify-attestation` を付けると `gh` で build provenance も検査します）。導入済みの版は取得し直しません。`--prefix` の既定は、root なら `/opt/jobworkerp`、それ以外は `~/.local/share/jobworkerp` です。
 - 引数から `<prefix>/jobworkerp.env`（権限 600）を書き（そのほかの jobworkerp の設定は `--env` と `--env-file` で渡します）、その設定だけで jobworkerp を前面で起動します。`--systemd` を付けると代わりに unit を入れ（user unit は `--user`、system unit を動かすユーザーは `--run-as`）、版か設定が変わったときに再起動します。`--no-start` は導入と設定だけを行います。
+- env ファイルは実行のたびに書き直します。ホストごとの設定は、代わりに `<prefix>/jobworkerp.local.env` に書いてください（[ホストごとの設定](#ホストごとの設定) を参照）。
+- jobworkerp は INFO のログ（`RUST_LOG=info`）を、1 行に 1 つの JSON で標準出力に出します。journald やログファイルで 1 件が 1 行に収まるようにするためです。端末で読みやすい複数行のテキストにするには `LOG_USE_JSON=false` にしてください。
 - jobworkerp が黙って無視する設定は拒否します。参加用トークンのない `--conductor-url`、`--run-as` のユーザーが読めないトークンファイル、`--default-concurrency`・`--channels`・`--channel-concurrencies` の一部だけの指定です。
 - `--join-token` の値はほかのローカルユーザーが `ps` で見られるので、`--join-token-file` を使ってください。jobworkerp はトークンファイルを起動時に読みます。ファイルのトークンを変えたら、`--systemd` ではスクリプトをもう一度実行してください（サービスを再起動します）。前面で動かしている場合は jobworkerp を起動し直してください。
-- `--enable-plugin-install` を付けると、jobworkerp が gRPC（`PluginService`、jobworkerp 0.27.0 以降。古い `--version` は拒否します）で送られたプラグインを受け付け、`<prefix>/work/installed-plugins` に置きます。プラグインは jobworkerp がそのユーザーの権限でロードするコードで、gRPC のポートに届く人は誰でも送れます。ポートは信頼できるネットワークの中に置いてください。
+- jobworkerp が gRPC（`PluginService`、jobworkerp 0.27.0 以降）で送られたプラグインを受け付け、`<prefix>/work/installed-plugins` に置くように設定します。conductor が[プラグインをインストール](#プラグインのインストール)できるようにするためです。`--disable-plugin-install` で無効にできます。古い `--version` では無効のままにして、そのことを表示します（`--enable-plugin-install` を付けた場合は拒否します）。プラグインは jobworkerp がそのユーザーの権限でロードするコードで、gRPC のポートに届く人は誰でも送れます（任意のコマンドを実行できるのと同じです）。ポートは信頼できるネットワークの中に置いてください。
 - 対応するホストは、glibc 2.39 以降の Linux x86_64/aarch64（Ubuntu 24.04、Debian 13 以降）と macOS arm64 です。すべての引数は `bash jobworkerp-host.sh --help` で確認できます。
 
 jobworkerp は、ジョブが求めるコマンドをそのユーザーの権限で何でも実行します。root で動かすと agent がホストを保守できる代わりに、何でもできてしまいます。そうしたくない場合は、専用のユーザーを `--run-as` で指定してください。
 
 #### 後から設定を変える
 
-変えたい引数も変えない引数も、すべて付けてスクリプトをもう一度実行してください。env ファイルはその実行の引数だけから書くので、省いた引数の設定は消えます。`--systemd` では、版か設定か unit が変わったときにサービスを再起動します。前面で動かしている場合は、jobworkerp を止めてからスクリプトを実行し直してください。
+変えたい引数も変えない引数も、すべて付けてスクリプトをもう一度実行してください。env ファイルはその実行の引数だけから書くので、省いた引数の設定は消えます。`--systemd` では、版か設定か unit が、スクリプトが前回サービスを起動・再起動したときと違えば、サービスを再起動します。前面で動かしている場合は、jobworkerp を止めてからスクリプトを実行し直してください。
 
 - **別の conductor に移す:** `--conductor-url` を変えます。新しい conductor の参加用トークンが違えば、トークンも変えます。再起動のとき、jobworkerp は古い conductor から登録を解除し、新しい conductor に同じ名前で登録します（新しい conductor に、同じ名前で手で追加した server があると拒否されます）。古い conductor には server が生きていない状態（`node.alive` が false）で残るので、不要ならそちらで削除してください。
 - **conductor に登録しない:** `--conductor-url` とそのほかの登録の引数を外します。
-- `<prefix>/work` の worker、SQLite のデータベース、plugin は残ります。
+- `<prefix>/work` の worker、SQLite のデータベース、plugin と、`<prefix>/jobworkerp.local.env`（下を参照）は残ります。
 
 jobworkerp は止まるときに実行中のジョブを待ちますが、systemd は止めるときの待ち時間（既定は 90 秒）を過ぎると強制終了します。そのため、それより長いジョブは再起動で中断されることがあります。
+
+#### ホストごとの設定
+
+`<prefix>/jobworkerp.local.env` には、引数では渡さない設定（そのホストに合わせた値など）を書きます。スクリプトは最初の実行で空のファイル（権限 600）を作り、以後は書き換えません。jobworkerp の更新などでスクリプトをもう一度実行しても、設定は残ります。1 行に 1 つ `KEY=VALUE` を書きます（`#` で始まる行はコメント）。systemd も読むので、値は 1 行にし、引用符とバックスラッシュは使えません。
+
+```bash
+# debug のログ: jobworkerp は両方で絞る（スクリプトは RUST_LOG=info を書く）
+printf 'LOG_LEVEL=debug\nRUST_LOG=debug,h2=info,sqlx=info\n' >>~/.local/share/jobworkerp/jobworkerp.local.env
+systemctl --user restart jobworkerp.service   # またはスクリプトをもう一度実行する
+```
+
+- ここの設定は、引数・`--env-file`・`--env` より優先します。上書きした設定は、スクリプトが名前を表示します。jobworkerp は起動のたびにこのファイルを読む（unit と下の launchd の agent が `jobworkerp.env` の後に読む）ので、変更は再起動で反映されます。スクリプトを実行すると引数と同じように検査し、`--systemd` では変更があればサービスを再起動します。
+- スクリプトは、`jobworkerp.env` が変わっていた（以前の版のスクリプトでは手で編集するしかなかった場合など）ときは、書き直す前に元の内容を `jobworkerp.env.bak`（権限 600）に残します。必要な設定はそこから `jobworkerp.local.env` に移してください。
 
 #### macOS でログイン時に起動する（launchd）
 
@@ -433,7 +448,7 @@ bash jobworkerp-host.sh --no-start --grpc-addr 0.0.0.0:9000 \
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>cd "$0/work" || exit 1; while IFS= read -r l; do case "$l" in ""|\#*) ;; *) export "$l" ;; esac; done &lt; "$0/jobworkerp.env"; exec "$0/current/all-in-one"</string>
+    <string>cd "$0/work" || exit 1; for f in "$0/jobworkerp.env" "$0/jobworkerp.local.env"; do [ -f "$f" ] || continue; while IFS= read -r l || [ -n "$l" ]; do case "$l" in ""|\#*) ;; *) export "$l" ;; esac; done &lt; "$f"; done; exec "$0/current/all-in-one"</string>
     <string>/Users/&lt;user&gt;/.local/share/jobworkerp</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -444,7 +459,7 @@ bash jobworkerp-host.sh --no-start --grpc-addr 0.0.0.0:9000 \
 </plist>
 ```
 
-agent は、`jobworkerp.env` の各行（コメントを除く）を環境変数にしてから jobworkerp を起動します。設定は env ファイルの 1 か所にまとまったままです。異常終了したときは、`Restart=on-failure` と同じく起動し直します。
+agent は、`jobworkerp.env`、続けて `jobworkerp.local.env` の各行（コメントを除く）を環境変数にしてから jobworkerp を起動します。systemd と同じく、設定はこの 2 つのファイルにまとまったままです。異常終了したときは、`Restart=on-failure` と同じく起動し直します。
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.jobworkerp.host.plist  # 起動（以後ログインのたびに起動）
@@ -457,7 +472,7 @@ launchctl bootout gui/$(id -u)/io.jobworkerp.host                               
 
 ## プラグインのインストール
 
-conductor は、プラグインのレジストリ（JSON の一覧。既定は公式の一覧）にある runner のプラグインを、受け付ける jobworkerp server に入れます。受け付けるのは、`PLUGIN_INSTALL_ENABLED=true` と `PLUGIN_INSTALL_DIR` を設定した jobworkerp 0.27.0 以降です。`jobworkerp-host.sh --enable-plugin-install`（[ホストで jobworkerp を起動する](#ホストで-jobworkerp-を起動する) を参照）と、[all-in-one イメージ](#all-in-one-イメージ) の `JW_PLUGIN_INSTALL_ENABLED=true` がこれを設定します。プラグインは jobworkerp がその実行ユーザーの権限でロードするコードで、jobworkerp の gRPC のポートには認証がありません。そのポートが信頼できるネットワークの中にある場合だけ有効にしてください。
+conductor は、プラグインのレジストリ（JSON の一覧。既定は公式の一覧）にある runner のプラグインを、受け付ける jobworkerp server に入れます。受け付けるのは、`PLUGIN_INSTALL_ENABLED=true` と `PLUGIN_INSTALL_DIR` を設定した jobworkerp 0.27.0 以降です。`jobworkerp-host.sh` は既定でこれを設定します（[ホストで jobworkerp を起動する](#ホストで-jobworkerp-を起動する) を参照）。[all-in-one イメージ](#all-in-one-イメージ) では `JW_PLUGIN_INSTALL_ENABLED=true` が設定します。プラグインは jobworkerp がその実行ユーザーの権限でロードするコードで、jobworkerp の gRPC のポートには認証がありません。そのポートが信頼できるネットワークの中にある場合だけ有効にしてください。
 
 - **判定**: server ごとに、プラグインを入れられるかを判定します。プラグインの ABI、server のプラットフォームと GPU と variant の要件、プラグインを受け付けるか、standalone か、runner の名前、更新か版を戻すことになるか、を見ます。結果は、互換、警告付きで互換、非互換、判定できない、のいずれかです。jobworkerp 0.28.0 以降は、CPU の x86-64 の level と、ロードできる CUDA のライブラリも報告します。CPU より高い level 向けにビルドした variant（worker が落ちます）と、CUDA の runtime のライブラリが足りない variant は選びません。それより古い jobworkerp ではこれらを確かめられないので、そうした variant は警告を受け入れたときだけ入れます。
 - **インストール**: conductor がプラグインのファイルを取得し、大きさと SHA-256 を確かめ、展開して各 server に送ります。指定した server の全部に入れるか、どこにも入れないかのどちらかです。1 台でも入れられないか、受け入れていない警告があれば、何も始めずに判定を返します。server ごとに 1 つの操作を作り、裏で進めます。進み具合と結果は DB に残ります。

@@ -11,3 +11,4 @@ log/
 mise.toml
 *.log
 /dist/
+*.key

@@ -169,6 +169,7 @@ fn outcomes(results: &[SyncResult]) -> Vec<SyncOutcome> {
 fn worker(name: &str) -> CheckTarget {
     CheckTarget::Worker {
         name: name.to_string(),
+        using: None,
     }
 }
 
@@ -680,5 +681,98 @@ fn workers_are_not_written_where_they_would_be_wrong() {
             .await
             .unwrap_err();
         assert!(matches!(app_error(error), UiEventHandlerError::NotFound(_)));
+    });
+}
+
+/// A WORKFLOW worker holding `definition` in its settings, encoded by the server's own settings
+/// schema, which has `allow_workflow_source_override` from jobworkerp 0.29.0.
+async fn write_workflow_worker(
+    process: &JobworkerpProcess,
+    name: &str,
+    definition: &str,
+    allow_override: bool,
+) {
+    JobworkerpClientWrapper::new(process.url(), None)
+        .await
+        .expect("connect jobworkerp")
+        .register_worker(
+            None,
+            Arc::new(HashMap::new()),
+            "WORKFLOW",
+            WorkerData {
+                name: name.to_string(),
+                response_type: ResponseType::Direct as i32,
+                ..Default::default()
+            },
+            Some(&serde_json::json!({
+                "workflowData": definition,
+                "allowWorkflowSourceOverride": allow_override,
+            })),
+        )
+        .await
+        .expect("register workflow worker");
+}
+
+fn missing_workers(server: &ServerReadiness) -> Vec<String> {
+    issue_codes(server)
+        .into_iter()
+        .filter(|(code, _, _)| *code == IssueCode::WorkerMissing)
+        .map(|(_, name, _)| name)
+        .collect()
+}
+
+#[test]
+#[ignore = "needs TEST_JOBWORKERP_ALL_IN_ONE_BIN (jobworkerp all-in-one 0.29.0+)"]
+fn args_replacing_a_workflow_fixed_in_settings_are_reported_unless_allowed() {
+    run(async {
+        let h = setup().await;
+        let a = JobworkerpProcess::spawn_with_env(&all_in_one_binary(), PLAIN);
+        let a_id = h.register("a", a.port(), true).await;
+        let settings_definition =
+            "do: [ { s: { run: { worker: { name: from-settings, arguments: {} } } } } ]";
+        for (name, allow) in [("fixed", false), ("replaceable", true)] {
+            write_workflow_worker(&a, name, settings_definition, allow).await;
+        }
+        let args = serde_json::json!({
+            "workflow_data": "do: [ { a: { run: { worker: { name: from-args, arguments: {} } } } } ]",
+            "input": "{}",
+        })
+        .to_string();
+        let check = |name: &str| CheckRequest {
+            target: worker(name),
+            server_ids: vec![a_id],
+            reference_server_id: None,
+            args: Some(args.clone()),
+            source_candidate_server_ids: Vec::new(),
+        };
+
+        // jobworkerp fails the job before reading either definition.
+        let fixed = h.check_request(check("fixed")).await;
+        let rejected: Vec<&TargetNotice> = fixed
+            .notices
+            .iter()
+            .filter(|n| n.code == NoticeCode::WorkflowSourceRejected)
+            .collect();
+        assert_eq!(rejected.len(), 1, "{:?}", fixed.notices);
+        assert!(rejected[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("worker 'fixed':")));
+        assert!(missing_workers(server(&fixed, a_id)).is_empty());
+
+        // With the flag the args' definition runs, so the worker it uses is required.
+        let replaceable = h.check_request(check("replaceable")).await;
+        assert!(
+            !replaceable
+                .notices
+                .iter()
+                .any(|n| n.code == NoticeCode::WorkflowSourceRejected),
+            "{:?}",
+            replaceable.notices
+        );
+        assert_eq!(
+            missing_workers(server(&replaceable, a_id)),
+            vec!["from-args".to_string()]
+        );
     });
 }
