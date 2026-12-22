@@ -153,8 +153,10 @@ pub fn definitions() -> Vec<Tool> {
         Tool::new(
             EXECUTE_FUNCTION,
             "Run a runner or a worker on a server. Waits for the result unless wait is false. \
-             Returns execution_id, state, output and error. The arguments are kept with the \
-             execution record, so pass secrets in settings or a registered worker instead.",
+             Returns execution_id, state, output and error. A runner runs once and is not \
+             retried when it fails; a worker follows its own retry policy. The arguments are kept \
+             with the execution record, so pass secrets in settings or a registered worker \
+             instead.",
             object(
                 json!({
                     "server": server(),

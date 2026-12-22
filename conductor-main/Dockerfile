@@ -9,7 +9,7 @@
 # on the CPU architecture. Base images are pinned by digest (multi-platform
 # index) so the published image is reproducible from this file.
 
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS prepare
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS prepare
 
 # rustls reads the system CA store. The account matches earlier images
 # (system user "conductor", home owned by group daemon) so mounted volumes
@@ -21,7 +21,7 @@ RUN apt-get update \
     && mkdir -p /home/conductor \
     && chown conductor:daemon /home/conductor
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 ARG TARGETARCH
 

@@ -404,7 +404,7 @@ start it.
 | `get_server` | Channels and worker instances of one server, each with host info (OS, CPU, memory, GPUs, disks, labels) and host status (free memory, load, free disk space, running jobs). When the server does not answer, the instances it last reported, marked `stale`. |
 | `list_functions` | Runners and workers of a server. |
 | `get_function` | JSON Schema of the settings and arguments of a function. |
-| `execute_function` | Run a runner or a worker. Waits for the result (the job timeout is 1200 seconds unless `timeout_sec` is given), or with `wait: false` (workers only) returns an execution id at once. |
+| `execute_function` | Run a runner or a worker. Waits for the result (the job timeout is 1200 seconds unless `timeout_sec` is given), or with `wait: false` (workers only) returns an execution id at once. A runner runs once and is not retried when it fails; a worker follows its own retry policy. |
 | `upsert_worker` | Register a runner with fixed settings as a worker on one or more servers; reports per server. |
 | `delete_worker` | Delete a worker from a server. |
 | `get_execution` | State and result of an execution. |

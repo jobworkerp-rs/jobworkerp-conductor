@@ -16,8 +16,8 @@ use infra::error::UiEventHandlerError;
 use jobworkerp_client::client::helper::UseJobworkerpClientHelper;
 use jobworkerp_client::client::wrapper::JobworkerpClientWrapper;
 use jobworkerp_client::jobworkerp::data::{
-    Empty, JobExecutionOverrides, ResponseType, ResultStatus, RunnerData, RunnerId, WorkerData,
-    WorkerId,
+    Empty, JobExecutionOverrides, ResponseType, ResultStatus, RetryPolicy, RetryType, RunnerData,
+    RunnerId, WorkerData, WorkerId,
 };
 use jobworkerp_client::jobworkerp::function::data::{
     FunctionCallOptions, FunctionResult, FunctionSpecs, WorkerOptions,
@@ -81,6 +81,24 @@ fn awaitable_worker_options(channel: Option<String>) -> WorkerOptions {
         broadcast_results: true,
         response_type: Some(ResponseType::Direct as i32),
         ..Default::default()
+    }
+}
+
+/// Options of the temporary worker that runs a runner once. jobworkerp retries
+/// such a run by default, also when options are given without a policy, and
+/// reports only the last attempt. The caller asked for one run and decides
+/// itself whether a failure may be repeated, so retrying is turned off.
+fn one_off_worker_options(channel: Option<String>) -> WorkerOptions {
+    WorkerOptions {
+        retry_policy: Some(RetryPolicy {
+            r#type: RetryType::None as i32,
+            // Unused without retries, but values below 1 are rejected.
+            basis: 1.0,
+            ..Default::default()
+        }),
+        // The server default for a runner call, which given options replace.
+        store_failure: true,
+        ..awaitable_worker_options(channel)
     }
 }
 
@@ -479,8 +497,7 @@ impl Connection {
                     settings_json: settings
                         .as_ref()
                         .map_or_else(|| "{}".to_string(), Value::to_string),
-                    // Without a channel the server defaults apply untouched.
-                    worker_options: channel.map(|channel| awaitable_worker_options(Some(channel))),
+                    worker_options: Some(one_off_worker_options(channel)),
                 };
                 (
                     function_call_request::Name::RunnerName(call_name(request)),
@@ -767,6 +784,21 @@ mod tests {
         assert_eq!(options.channel.as_deref(), Some("heavy"));
         assert!(options.broadcast_results);
         assert_eq!(options.response_type, Some(ResponseType::Direct as i32));
+    }
+
+    #[test]
+    fn one_off_options_turn_retries_off_with_and_without_a_channel() {
+        for channel in [None, Some("heavy".to_string())] {
+            let options = one_off_worker_options(channel.clone());
+            let policy = options.retry_policy.expect("an explicit policy");
+            assert_eq!(policy.r#type, RetryType::None as i32);
+            assert_eq!(policy.max_retry, 0);
+            assert!(policy.basis >= 1.0, "jobworkerp rejects a smaller basis");
+            assert_eq!(options.channel, channel);
+            assert!(options.store_failure);
+            assert!(options.broadcast_results);
+            assert_eq!(options.response_type, Some(ResponseType::Direct as i32));
+        }
     }
 
     #[test]

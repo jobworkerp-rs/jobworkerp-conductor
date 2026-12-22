@@ -12,6 +12,8 @@ mod support;
 use app::app::server_operation::{
     ExecuteRequest, ExecuteTarget, ExecutionState, ServerOperationApp, UpsertWorkerRequest,
 };
+use serde_json::{json, Value};
+use std::time::Duration;
 use support::{all_in_one_binary, command, run, setup, JobworkerpProcess};
 
 const CHANNELS: &[(&str, &str)] = &[
@@ -199,4 +201,98 @@ fn a_call_runs_on_the_channel_named_and_an_unknown_channel_is_rejected() {
             .unwrap()
             .contains("has no channel 'no-such-channel'"));
     });
+}
+
+/// A failure must not repeat the side effects of a run the caller asked for
+/// once.
+#[test]
+#[ignore = "needs a jobworkerp all-in-one binary (TEST_JOBWORKERP_ALL_IN_ONE_BIN)"]
+fn a_failed_runner_call_is_not_run_again() {
+    run(async {
+        let h = setup().await;
+        let a = JobworkerpProcess::spawn_with_env(&all_in_one_binary(), CHANNELS);
+        h.register("a", a.port(), true).await;
+        let shell = |script: String| {
+            json!({
+                "command": "sh",
+                "args": ["-c", script],
+                "treat_nonzero_as_error": true,
+            })
+        };
+
+        for channel in [None, Some("heavy")] {
+            let call = |name: &str, arguments: Value| ExecuteRequest {
+                target: ExecuteTarget::Runner {
+                    name: name.to_string(),
+                    settings: None,
+                    channel: channel.map(ToString::to_string),
+                },
+                arguments,
+                ..command("a", "")
+            };
+            let [failing, slow, nested] = ["command", "timeout", "workflow"]
+                .map(|kind| format!("{kind}-{}", channel.unwrap_or("default")));
+            let calls = [
+                (
+                    &failing,
+                    call("COMMAND", shell(format!("echo ran >> {failing}; exit 3"))),
+                ),
+                (
+                    &slow,
+                    ExecuteRequest {
+                        timeout_sec: Some(1),
+                        ..call("COMMAND", shell(format!("echo ran >> {slow}; sleep 5")))
+                    },
+                ),
+                (
+                    &nested,
+                    ExecuteRequest {
+                        method: Some("run".to_string()),
+                        ..call(
+                            "WORKFLOW",
+                            json!({"workflow_data": failing_workflow(&nested), "input": "{}"}),
+                        )
+                    },
+                ),
+            ];
+            for (marker, request) in calls {
+                let report = h.app.execute(request).await.unwrap();
+                assert_eq!(report.state, ExecutionState::Failed, "{marker}: {report:?}");
+            }
+            // A retry starts about a second after the failure.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            for marker in [&failing, &slow, &nested] {
+                let runs = std::fs::read_to_string(a.workspace().join(marker)).unwrap();
+                assert_eq!(runs.lines().count(), 1, "{marker} ran more than once");
+            }
+        }
+    });
+}
+
+/// A workflow that appends a line to `marker` and then fails.
+fn failing_workflow(marker: &str) -> String {
+    format!(
+        r#"
+document:
+  name: fail-after-marker
+  namespace: default
+  title: append to a marker file and fail
+  version: 0.0.1
+  dsl: 0.0.2
+input:
+  schema:
+    document:
+      type: object
+do:
+  - Fail:
+      run:
+        runner:
+          name: COMMAND
+          settings: {{}}
+          arguments:
+            command: sh
+            args: ["-c", "echo ran >> {marker}; exit 3"]
+            treatNonzeroAsError: true
+"#
+    )
 }

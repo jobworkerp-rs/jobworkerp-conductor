@@ -311,7 +311,7 @@ grpcurl -plaintext -d "$(jq -n --rawfile t settings.toml \
 | `get_server` | 1 つの server の channel と worker instance の一覧。worker instance ごとにホスト情報（OS、CPU、メモリ、GPU、ディスク、ラベル）とホスト状況（空きメモリ、負荷、ディスクの空き容量、実行中のジョブ数）を返します。server が応答しないときは、最後に報告された worker instance を `stale` を付けて返します。 |
 | `list_functions` | server の runner と worker の一覧。 |
 | `get_function` | 関数の設定と引数の JSON Schema。 |
-| `execute_function` | runner または worker を実行します。結果を待つ（`timeout_sec` を指定しなければジョブの timeout は 1200 秒）か、`wait: false`（worker のみ）で実行 ID だけをすぐに返します。 |
+| `execute_function` | runner または worker を実行します。結果を待つ（`timeout_sec` を指定しなければジョブの timeout は 1200 秒）か、`wait: false`（worker のみ）で実行 ID だけをすぐに返します。runner の実行は 1 回だけで、失敗しても再試行しません。worker は登録された再試行の設定に従います。 |
 | `upsert_worker` | 設定を固定した runner を、1 つ以上の server に worker として登録します。server ごとの成否を返します。 |
 | `delete_worker` | server から worker を削除します。 |
 | `get_execution` | 実行の状態と結果。 |
